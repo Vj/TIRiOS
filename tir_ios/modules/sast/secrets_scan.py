@@ -50,7 +50,7 @@ SECRET_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None, str]] = {
     "Generic Hardcoded Secret Assignment": (
         re.compile(
             r"(?i)(?:api[_-]?key|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key|private[_-]?key)"
-            r"\s*[:=]\s*[\"']([A-Za-z0-9+/=_\-]{16,128})[\"']"
+            r"[\"']?\s*[:=]\s*[\"']([A-Za-z0-9+/=_\-]{16,128})[\"']"
         ),
         Severity.HIGH,
         "Externalize static credentials to a secure backend token-exchange flow rather than hardcoding secrets in client code or plists.",
@@ -109,7 +109,7 @@ class SecretsScanner:
 
         return findings
 
-    def _extract_macho_strings(self) -> Iterable[str]:
+    def extract_macho_strings(self, max_section_bytes: int = 20 * 1024 * 1024) -> Iterable[str]:
         fat_binary = lief.MachO.parse(str(self.main_binary_path))
         if not fat_binary:
             return []
@@ -117,18 +117,33 @@ class SecretsScanner:
         extracted: List[str] = []
         for binary in fat_binary:
             for section in binary.sections:
-                if section.name in {"__cstring", "__ustring", "__cfstring"}:
-                    raw = bytes(section.content)
+                if section.name == "__cstring":
+                    raw = bytes(section.content)[:max_section_bytes]
                     for chunk in raw.split(b"\x00"):
                         if len(chunk) >= 8:
                             try:
                                 extracted.append(chunk.decode("utf-8"))
                             except UnicodeDecodeError:
                                 continue
+                elif section.name == "__ustring":
+                    raw = bytes(section.content)[:max_section_bytes]
+                    for chunk in raw.split(b"\x00\x00"):
+                        if len(chunk) % 2 == 1:
+                            chunk += b"\x00"
+                        if len(chunk) >= 16:
+                            try:
+                                decoded = chunk.decode("utf-16-le").strip("\x00")
+                                if len(decoded) >= 8:
+                                    extracted.append(decoded)
+                            except UnicodeDecodeError:
+                                continue
         return ["\n".join(extracted)]
 
+    def _extract_macho_strings(self) -> Iterable[str]:
+        return self.extract_macho_strings()
+
     @staticmethod
-    def _read_asset_as_text(file_path: Path) -> str:
+    def read_asset_as_text(file_path: Path) -> str:
         try:
             raw = file_path.read_bytes()
             if file_path.suffix.lower() in {".plist", ".strings"} and raw.startswith(b"bplist"):
@@ -137,6 +152,10 @@ class SecretsScanner:
             return raw.decode("utf-8", errors="ignore")
         except Exception:
             return ""
+
+    @staticmethod
+    def _read_asset_as_text(file_path: Path) -> str:
+        return SecretsScanner.read_asset_as_text(file_path)
 
     @staticmethod
     def _flatten_plist(obj: object, prefix: str = "") -> str:

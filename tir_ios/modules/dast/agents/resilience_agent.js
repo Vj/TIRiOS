@@ -18,17 +18,26 @@ if (ObjC.available) {
     ]);
 
     // 1. Keychain Accessibility Flag Inspection (SecItemAdd / SecItemUpdate)
-    ['SecItemAdd', 'SecItemUpdate'].forEach((fnName) => {
+    // Note: SecItemAdd(attributes, result) uses args[0]; SecItemUpdate(query, attributesToUpdate) uses args[1].
+    [
+        { fnName: 'SecItemAdd', attrIndex: 0 },
+        { fnName: 'SecItemUpdate', attrIndex: 1 }
+    ].forEach(({ fnName, attrIndex }) => {
         const fnPtr = Module.findExportByName('Security', fnName);
         if (!fnPtr) return;
 
         Interceptor.attach(fnPtr, {
             onEnter(args) {
                 try {
-                    const dict = new ObjC.Object(args[0]);
+                    if (args[attrIndex].isNull()) return;
+                    const dict = new ObjC.Object(args[attrIndex]);
                     if (!dict || !dict.objectForKey_) return;
 
                     const accessible = dict.objectForKey_('pdmn'); // kSecAttrAccessible
+                    if (fnName === 'SecItemUpdate' && !accessible) {
+                        // Updating another attribute (e.g. value data) without changing accessibility
+                        return;
+                    }
                     const service = dict.objectForKey_('svce');    // kSecAttrService
                     const account = dict.objectForKey_('acct');    // kSecAttrAccount
 
@@ -70,30 +79,33 @@ if (ObjC.available) {
         });
     }
 
-    ['UIApplicationWillResignActiveNotification', 'UISceneWillDeactivateNotification'].forEach((notifName) => {
-        const NSNotificationCenter = ObjC.classes.NSNotificationCenter;
-        if (NSNotificationCenter && NSNotificationCenter['- postNotificationName:object:userInfo:']) {
-            Interceptor.attach(NSNotificationCenter['- postNotificationName:object:userInfo:'].implementation, {
-                onEnter(args) {
-                    const name = new ObjC.Object(args[2]).toString();
-                    if (name === notifName) {
-                        backgroundEntered = true;
-                        windowModifiedOnBackground = false;
-                        setTimeout(() => {
-                            if (!windowModifiedOnBackground) {
-                                emitEvent(
-                                    'SNAPSHOT_NOT_OBSCURED',
-                                    name,
-                                    `App transitioned to background (${name}) without adding a privacy overlay or hiding sensitive windows`
-                                );
-                            }
-                            backgroundEntered = false;
-                        }, 150);
-                    }
+    const BACKGROUND_NOTIFICATIONS = new Set([
+        'UIApplicationWillResignActiveNotification',
+        'UISceneWillDeactivateNotification'
+    ]);
+    const NSNotificationCenter = ObjC.classes.NSNotificationCenter;
+    if (NSNotificationCenter && NSNotificationCenter['- postNotificationName:object:userInfo:']) {
+        Interceptor.attach(NSNotificationCenter['- postNotificationName:object:userInfo:'].implementation, {
+            onEnter(args) {
+                if (args[2].isNull()) return;
+                const name = new ObjC.Object(args[2]).toString();
+                if (BACKGROUND_NOTIFICATIONS.has(name)) {
+                    backgroundEntered = true;
+                    windowModifiedOnBackground = false;
+                    setTimeout(() => {
+                        if (!windowModifiedOnBackground) {
+                            emitEvent(
+                                'SNAPSHOT_NOT_OBSCURED',
+                                name,
+                                `App transitioned to background (${name}) without adding a privacy overlay or hiding sensitive windows`
+                            );
+                        }
+                        backgroundEntered = false;
+                    }, 150);
                 }
-            });
-        }
-    });
+            }
+        });
+    }
 
     // 3. Passive Telemetry for Jailbreak & Anti-Debugging Defenses
     const telemetry = {
@@ -101,13 +113,27 @@ if (ObjC.available) {
         sawAntiDebugCheck: false
     };
 
-    const JB_PATHS = ['/Applications/Cydia.app', '/Library/MobileSubstrate', '/bin/bash', '/usr/sbin/sshd', '/var/jb'];
-    ['stat', 'stat64', 'access', 'fopen'].forEach((fnName) => {
+    const JB_PATHS = [
+        '/Applications/Cydia.app',
+        '/Library/MobileSubstrate',
+        '/bin/bash',
+        '/usr/sbin/sshd',
+        '/var/jb',
+        '/var/jb/Applications/Sileo.app',
+        '/var/jb/usr/bin/ssh',
+        '/var/jb/Library/MobileSubstrate',
+        '/private/preboot',
+        'Substitute',
+        'libhooker',
+        'ElleKit'
+    ];
+    ['stat', 'stat64', 'access', 'fopen', 'lstat'].forEach((fnName) => {
         const ptr = Module.findExportByName('libSystem.B.dylib', fnName);
         if (!ptr) return;
         Interceptor.attach(ptr, {
             onEnter(args) {
                 try {
+                    if (args[0].isNull()) return;
                     const path = args[0].readUtf8String();
                     if (path && JB_PATHS.some((jb) => path.includes(jb))) {
                         telemetry.sawJailbreakCheck = true;
@@ -117,11 +143,27 @@ if (ObjC.available) {
         });
     });
 
+    const dyldImageNamePtr = Module.findExportByName('libdyld.dylib', '_dyld_get_image_name');
+    if (dyldImageNamePtr) {
+        Interceptor.attach(dyldImageNamePtr, {
+            onLeave(retval) {
+                try {
+                    if (retval.isNull()) return;
+                    const img = retval.readUtf8String();
+                    if (img && (img.includes('Substrate') || img.includes('Frida') || img.includes('ElleKit') || img.includes('libhooker'))) {
+                        telemetry.sawJailbreakCheck = true;
+                    }
+                } catch (_) {}
+            }
+        });
+    }
+
     const sysctlPtr = Module.findExportByName('libSystem.B.dylib', 'sysctl');
     if (sysctlPtr) {
         Interceptor.attach(sysctlPtr, {
             onEnter(args) {
                 try {
+                    if (args[0].isNull() || args[1].toInt32() < 2) return;
                     // CTL_KERN (1), KERN_PROC (14), KERN_PROC_PID (1)
                     const mib0 = args[0].readS32();
                     const mib1 = args[0].add(4).readS32();

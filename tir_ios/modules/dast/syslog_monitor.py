@@ -1,3 +1,4 @@
+import logging
 import re
 import threading
 from typing import Dict, List, Set, Tuple
@@ -6,10 +7,12 @@ from tir_ios.core.device_bridge import IOSDeviceBridge
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 
+logger = logging.getLogger(__name__)
+
 
 LOG_LEAK_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] = {
     "Bearer / Authorization Token in Logs": (
-        re.compile(r"(?i)(?:authorization|bearer)\s*[:=]\s*['\"]?[A-Za-z0-9._\-]{16,}"),
+        re.compile(r"(?i)(?:authorization\s*[:=]\s*(?:bearer\s+)?|bearer\s+)['\"]?[A-Za-z0-9._\-]{16,}"),
         Severity.HIGH,
     ),
     "JWT Token Written to Syslog": (
@@ -56,10 +59,13 @@ class SyslogLeakMonitor:
             return list(self._findings)
 
     def _watch_loop(self) -> None:
-        for line in self.bridge.stream_syslog(process_filter=self.executable_name):
-            if self._stop_event.is_set():
-                break
-            self._inspect_line(line)
+        try:
+            for line in self.bridge.stream_syslog(process_filter=self.executable_name):
+                if self._stop_event.is_set():
+                    break
+                self._inspect_line(line)
+        except Exception as exc:
+            logger.debug("Syslog stream stopped with error: %s", exc)
 
     def _inspect_line(self, line: str) -> None:
         for rule_name, (pattern, severity_override) in LOG_LEAK_PATTERNS.items():

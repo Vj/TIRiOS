@@ -1,0 +1,72 @@
+{
+  "metadata": {
+    "schema_version": "1.0.0",
+    "source": "TIRiOS Bundled Offline iOS Security Advisory Database",
+    "last_updated": "2026-12-01"
+  },
+  "advisories": [
+    {
+      "package": "Alamofire",
+      "aliases": ["Alamofire.framework"],
+      "affected_below": "5.9.0",
+      "cve": "TIR-ADV-ALAMOFIRE-001",
+      "severity": "Medium",
+      "title": "Legacy Alamofire version (< 5.9.0) missing modern ServerTrustManager pinning defaults",
+      "remediation": "Upgrade Alamofire to >= 5.9.0 and configure PinnedCertificatesTrustEvaluator or PublicKeysTrustEvaluator."
+    },
+    {
+      "package": "AFNetworking",
+      "aliases": ["AFNetworking.framework"],
+      "affected_below": "4.0.1",
+      "cve": "CVE-2015-3651",
+      "severity": "High",
+      "title": "AFNetworking legacy SSL pinning / hostname validation weakness",
+      "remediation": "Migrate away from deprecated AFNetworking 2.x/3.x to URLSession or Alamofire >= 5.9.0."
+    },
+    {
+      "package": "SDWebImage",
+      "aliases": ["SDWebImage.framework"],
+      "affected_below": "5.19.0",
+      "cve": "TIR-ADV-SDWEBIMAGE-001",
+      "severity": "Low",
+      "title": "Outdated SDWebImage image decoder version",
+      "remediation": "Update SDWebImage to >= 5.19.0 to pick up image codec hardening fixes."
+    },
+    {
+      "package": "Realm",
+      "aliases": ["Realm.framework", "RealmSwift", "RealmSwift.framework"],
+      "affected_below": "10.45.0",
+      "cve": "TIR-ADV-REALM-001",
+      "severity": "Low",
+      "title": "Outdated Realm local storage SDK",
+      "remediation": "Upgrade Realm / RealmSwift to >= 10.45.0 and ensure encryptionConfiguration is enabled for sensitive stores."
+    },
+    {
+      "package": "OpenSSL",
+      "aliases": ["OpenSSL.framework", "libssl", "BoringSSL"],
+      "affected_below": "3.0.13",
+      "cve": "CVE-2024-0727",
+      "severity": "High",
+      "title": "Outdated OpenSSL embedded cryptographic library",
+      "remediation": "Update embedded OpenSSL to >= 3.0.13 or prefer Apple CryptoKit / Security.framework."
+    },
+    {
+      "package": "SQLCipher",
+      "aliases": ["SQLCipher.framework"],
+      "affected_below": "4.5.5",
+      "cve": "TIR-ADV-SQLCIPHER-001",
+      "severity": "Medium",
+      "title": "Legacy SQLCipher version (verify PBKDF2/HMAC settings)",
+      "remediation": "Upgrade SQLCipher to >= 4.5.5 using default cipher compatibility 4 settings."
+    },
+    {
+      "package": "FirebaseCore",
+      "aliases": ["FirebaseAnalytics", "FirebaseCore.framework", "GoogleUtilities"],
+      "affected_below": "10.22.0",
+      "cve": "TIR-ADV-FIREBASE-001",
+      "severity": "Low",
+      "title": "Outdated Firebase iOS SDK without latest App Check & privacy manifest updates",
+      "remediation": "Upgrade Firebase iOS SDK to >= 10.22.0 and include PrivacyInfo.xcprivacy."
+    }
+  ]
+}

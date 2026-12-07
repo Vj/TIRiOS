@@ -26,11 +26,22 @@ class ResilienceRuntimeAuditor:
         self.agent_path = agent_path or (Path(__file__).parent / "agents" / "resilience_agent.js")
         self.keychain_auditor = KeychainAndSnapshotAuditor(registry=self.registry)
         self._session: Optional[frida.core.Session] = None
+        self._owns_session: bool = True
         self._script: Optional[frida.core.Script] = None
 
-    def start(self, spawn: bool = False) -> None:
+    def attach_to_session(self, session: frida.core.Session) -> None:
+        """Loads resilience_agent.js onto an existing Frida session (e.g. shared spawned process)."""
+        source = self.agent_path.read_text(encoding="utf-8")
+        self._session = session
+        self._owns_session = False
+        self._script = session.create_script(source)
+        self._script.on("message", self._on_message)
+        self._script.load()
+
+    def start(self, spawn: bool = False, target: int | str | None = None) -> None:
         device = frida.get_device(self.udid) if self.udid else frida.get_usb_device(timeout=5)
         source = self.agent_path.read_text(encoding="utf-8")
+        self._owns_session = True
 
         if spawn:
             pid = device.spawn([self.bundle_id])
@@ -40,7 +51,8 @@ class ResilienceRuntimeAuditor:
             self._script.load()
             device.resume(pid)
         else:
-            self._session = device.attach(self.bundle_id)
+            attach_target = target if target is not None else self.bundle_id
+            self._session = device.attach(attach_target)
             self._script = self._session.create_script(source)
             self._script.on("message", self._on_message)
             self._script.load()
@@ -53,7 +65,7 @@ class ResilienceRuntimeAuditor:
                 self._script.unload()
             except Exception:
                 pass
-        if self._session:
+        if self._session and self._owns_session:
             try:
                 self._session.detach()
             except Exception:

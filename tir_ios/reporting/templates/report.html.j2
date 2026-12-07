@@ -2,25 +2,25 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>TIRiOS VAPT Security Assessment Report - {{ metadata.app_name }}</title>
+  <title>TIRiOS v{{ metadata.tool_version or "1.0.0" }} VAPT Report - {{ metadata.app_name }}</title>
   <style>
     @page {
       size: A4;
       margin: 18mm 16mm 18mm 16mm;
       @top-left {
-        content: "TIRiOS | iOS Mobile Application VAPT Report";
+        content: "TIRiOS v1.0.0 | CONFIDENTIAL - iOS VAPT Report";
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 8pt;
         color: #64748b;
       }
       @top-right {
-        content: "{{ metadata.bundle_id }} (v{{ metadata.bundle_version }})";
+        content: "{{ css_bundle_header | safe }}";
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 8pt;
         color: #64748b;
       }
       @bottom-left {
-        content: "CONFIDENTIAL — OWASP MASVS v2.0 / MASTG Aligned";
+        content: "CONFIDENTIAL — OWASP MASVS v2.0 / MASTG / API Top 10";
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
         font-size: 8pt;
         color: #64748b;
@@ -39,6 +39,7 @@
       font-size: 9.5pt;
       line-height: 1.45;
       margin: 0;
+      padding: 16px;
     }
 
     .cover-banner {
@@ -50,17 +51,8 @@
       border-left: 6px solid #38bdf8;
     }
 
-    .cover-banner h1 {
-      margin: 0 0 4px 0;
-      font-size: 18pt;
-      letter-spacing: 0.3px;
-    }
-
-    .cover-banner .subtitle {
-      color: #94a3b8;
-      font-size: 9.5pt;
-      margin: 0;
-    }
+    .cover-banner h1 { margin: 0 0 4px 0; font-size: 18pt; }
+    .cover-banner .subtitle { color: #94a3b8; font-size: 9.5pt; margin: 0; }
 
     h2 {
       font-size: 12pt;
@@ -71,11 +63,11 @@
       margin-bottom: 10px;
     }
 
-    .meta-table {
+    .meta-table, .summary-table {
       width: 100%;
       border-collapse: collapse;
       margin-bottom: 16px;
-      font-size: 9pt;
+      font-size: 8.8pt;
     }
 
     .meta-table td {
@@ -86,7 +78,7 @@
     .meta-table td.label {
       background: #f8fafc;
       font-weight: 600;
-      width: 22%;
+      width: 20%;
       color: #475569;
     }
 
@@ -107,18 +99,8 @@
       background: #f8fafc;
     }
 
-    .kpi-card .count {
-      font-size: 16pt;
-      font-weight: 700;
-      display: block;
-    }
-
-    .kpi-card .lbl {
-      font-size: 7.5pt;
-      text-transform: uppercase;
-      font-weight: 600;
-      letter-spacing: 0.5px;
-    }
+    .kpi-card .count { font-size: 16pt; font-weight: 700; display: block; }
+    .kpi-card .lbl { font-size: 7.5pt; text-transform: uppercase; font-weight: 600; }
 
     .sev-Critical { color: #991b1b; border-top: 3px solid #dc2626; }
     .sev-High     { color: #9a3412; border-top: 3px solid #ea580c; }
@@ -141,13 +123,6 @@
     .badge-Medium   { background: #d97706; }
     .badge-Low      { background: #2563eb; }
     .badge-Info     { background: #64748b; }
-
-    .summary-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 8.5pt;
-      margin-bottom: 18px;
-    }
 
     .summary-table th {
       background: #0f172a;
@@ -178,16 +153,8 @@
       font-weight: 600;
     }
 
-    .finding-body {
-      padding: 8px 10px;
-      font-size: 8.8pt;
-    }
-
-    .finding-meta {
-      color: #475569;
-      font-size: 8pt;
-      margin-bottom: 6px;
-    }
+    .finding-body { padding: 8px 10px; font-size: 8.8pt; }
+    .finding-meta { color: #475569; font-size: 8pt; margin-bottom: 6px; }
 
     .code-box {
       background: #f8fafc;
@@ -199,17 +166,35 @@
       word-break: break-all;
       margin: 4px 0 6px 0;
     }
+
+    .filter-bar { margin-bottom: 12px; }
+    .filter-bar button {
+      padding: 4px 10px;
+      margin-right: 4px;
+      border: 1px solid #cbd5e1;
+      background: #f8fafc;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 8pt;
+    }
+    @media print { .filter-bar { display: none; } }
   </style>
 </head>
 <body>
 
   <div class="cover-banner">
     <h1>TIRiOS Security Assessment Report</h1>
-    <p class="subtitle">Automated Static &amp; Dynamic Vulnerability Assessment (OWASP MASVS v2.0 / MASTG)</p>
+    <p class="subtitle">Enterprise iOS Security Assessment &amp; Penetration Testing Platform (v{{ metadata.tool_version or "1.0.0" }} | CONFIDENTIAL)</p>
   </div>
 
-  <h2>1. Target Application &amp; Assessment Metadata</h2>
+  <h2>1. Engagement &amp; Target Application Identification</h2>
   <table class="meta-table">
+    <tr>
+      <td class="label">Client</td>
+      <td>{{ metadata.client_name or "Internal Security Assessment" }}</td>
+      <td class="label">Engagement ID</td>
+      <td><code>{{ metadata.engagement_id or "N/A" }}</code></td>
+    </tr>
     <tr>
       <td class="label">Application Name</td>
       <td>{{ metadata.app_name }}</td>
@@ -217,16 +202,24 @@
       <td><code>{{ metadata.bundle_id }}</code></td>
     </tr>
     <tr>
-      <td class="label">App Version</td>
-      <td>{{ metadata.bundle_version }}</td>
+      <td class="label">App Version / Build</td>
+      <td>{{ metadata.bundle_version }} ({{ metadata.build_number or "N/A" }})</td>
       <td class="label">Minimum iOS</td>
       <td>iOS {{ metadata.min_os_version }}</td>
     </tr>
     <tr>
+      <td class="label">Profile / Team ID</td>
+      <td>{{ metadata.profile or "standard" }} / <code>{{ metadata.team_id or "N/A" }}</code></td>
       <td class="label">Architectures</td>
       <td>{{ metadata.architectures | join(", ") if metadata.architectures else "N/A" }}</td>
+    </tr>
+    <tr>
+      <td class="label">Application SHA-256</td>
+      <td colspan="3"><code>{{ metadata.app_sha256 or "N/A" }}</code></td>
+    </tr>
+    <tr>
       <td class="label">Generated At (UTC)</td>
-      <td>{{ generated_at }}</td>
+      <td colspan="3">{{ generated_at }}</td>
     </tr>
   </table>
 
@@ -240,24 +233,50 @@
     {% endfor %}
   </div>
 
+  {% if assessment_summary %}
+  <p>
+    <strong>Test Coverage:</strong>
+    {{ assessment_summary.completion_percentage | default(0) }}% executed
+    (Passed: {{ assessment_summary.passed_tests | default(0) }},
+    Failed: {{ assessment_summary.failed_tests | default(0) }},
+    Blocked: {{ assessment_summary.blocked_tests | default(0) }},
+    Error: {{ assessment_summary.error_tests | default(0) }},
+    Not Tested: {{ assessment_summary.not_tested | default(0) }},
+    N/A: {{ assessment_summary.not_applicable | default(0) }}).
+  </p>
+  {% if assessment_summary.assistant_analysis %}
+  <p>{{ assessment_summary.assistant_analysis.executive_narrative }}</p>
+  {% endif %}
+  {% endif %}
+
   {% if findings %}
+  <div class="filter-bar">
+    <strong>Filter Findings:</strong>
+    <button onclick="filterSev('ALL')">All</button>
+    {% for sev in ["Critical", "High", "Medium", "Low", "Info"] %}
+    <button onclick="filterSev('{{ sev }}')">{{ sev }}</button>
+    {% endfor %}
+  </div>
+
   <table class="summary-table">
     <thead>
       <tr>
-        <th style="width: 15%;">Rule ID</th>
+        <th style="width: 14%;">Rule ID</th>
         <th style="width: 10%;">Severity</th>
-        <th style="width: 8%;">CVSS</th>
-        <th style="width: 18%;">OWASP MASVS</th>
-        <th style="width: 49%;">Finding Title</th>
+        <th style="width: 7%;">CVSS</th>
+        <th style="width: 17%;">OWASP MASVS</th>
+        <th style="width: 14%;">Validation</th>
+        <th style="width: 38%;">Finding Title</th>
       </tr>
     </thead>
     <tbody>
       {% for f in findings %}
-      <tr>
+      <tr class="finding-row" data-sev="{{ f.severity }}">
         <td><code>{{ f.finding_id }}</code></td>
         <td><span class="badge badge-{{ f.severity }}">{{ f.severity }}</span></td>
         <td>{{ "%.1f"|format(f.cvss_score) }}</td>
         <td>{{ f.masvs_category }}</td>
+        <td>{{ f.validation_status or "Suspected" }} ({{ f.confidence or "Medium" }})</td>
         <td>{{ f.title }}</td>
       </tr>
       {% endfor %}
@@ -266,7 +285,7 @@
 
   <h2>3. Detailed Technical Findings &amp; Remediation</h2>
   {% for f in findings %}
-  <div class="finding-card">
+  <div class="finding-card" data-sev="{{ f.severity }}">
     <div class="finding-header">
       <span class="badge badge-{{ f.severity }}">{{ f.severity }}</span>
       &nbsp;<code>{{ f.finding_id }}</code> — {{ f.title }}
@@ -274,13 +293,19 @@
     <div class="finding-body">
       <div class="finding-meta">
         <strong>Phase:</strong> {{ f.phase }} &nbsp;|&nbsp;
-        <strong>CVSS v3.1:</strong> {{ "%.1f"|format(f.cvss_score) }} &nbsp;|&nbsp;
+        <strong>CVSS:</strong> {{ "%.1f"|format(f.cvss_score) }} {{ f.cvss_vector }} &nbsp;|&nbsp;
         <strong>MASVS:</strong> {{ f.masvs_category }} &nbsp;|&nbsp;
-        <strong>MASTG:</strong> {{ f.mastg_test_id }}
+        <strong>MASTG:</strong> {{ f.mastg_test_id }} &nbsp;|&nbsp;
+        <strong>CWE:</strong> {{ f.cwe or "N/A" }} &nbsp;|&nbsp;
+        <strong>Status:</strong> {{ f.validation_status or "Suspected" }} / {{ f.retest_status or "Open" }}
       </div>
-      <div><strong>Affected Location:</strong> <code>{{ f.location }}</code></div>
+      <div><strong>Affected Component / Location:</strong> <code>{{ f.location }}</code></div>
+      {% if f.description %}<div><strong>Description:</strong> {{ f.description }}</div>{% endif %}
       <div class="code-box">{{ f.evidence }}</div>
+      {% if f.poc %}<div><strong>POC / Verification:</strong> {{ f.poc }}</div>{% endif %}
+      {% if f.impact %}<div><strong>Impact:</strong> {{ f.impact }} (Likelihood: {{ f.likelihood or "Medium" }})</div>{% endif %}
       <div><strong>Remediation:</strong> {{ f.remediation }}</div>
+      {% if f.evidence_ids %}<div><strong>Linked Evidence IDs:</strong> <code>{{ f.evidence_ids | join(", ") }}</code></div>{% endif %}
     </div>
   </div>
   {% endfor %}
@@ -288,5 +313,92 @@
   <p>No security findings were identified across the executed checks.</p>
   {% endif %}
 
+  {% if testcase_results %}
+  <h2>4. OWASP MASVS / MASTG Test Execution Matrix</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th>Test ID</th>
+        <th>Test Case</th>
+        <th>Mode</th>
+        <th>Execution Status</th>
+        <th>Evidence</th>
+        <th>Reason</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for t in testcase_results %}
+      <tr>
+        <td><code>{{ t.testcase_id }}</code></td>
+        <td>{{ t.name }}</td>
+        <td>{{ t.mode }}</td>
+        <td><strong>{{ t.status }}</strong></td>
+        <td>{{ t.evidence_present or ("Yes" if t.status in ["Passed", "Failed"] else "No") }}</td>
+        <td>{{ t.reason }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if permissions %}
+  <h2>5. Application Permissions &amp; Privacy Assessment</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th>Permission</th>
+        <th>Status</th>
+        <th>Necessity</th>
+        <th>Impact</th>
+        <th>Recommendation</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in permissions %}
+      <tr>
+        <td><code>{{ p.permission_id }}</code> ({{ p.friendly_name }})</td>
+        <td>{{ p.declaration_status }}</td>
+        <td>{{ p.appears_necessary }}</td>
+        <td>{{ p.security_privacy_impact }}</td>
+        <td>{{ p.recommendation }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if evidence_items %}
+  <h2>6. Evidence Appendix</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th>Evidence ID</th>
+        <th>Finding</th>
+        <th>Type</th>
+        <th>Timestamp</th>
+        <th>SHA-256</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for ev in evidence_items %}
+      <tr>
+        <td><code>{{ ev.evidence_id }}</code></td>
+        <td><code>{{ ev.finding_id }}</code></td>
+        <td>{{ ev.artifact_type }}</td>
+        <td>{{ ev.timestamp }}</td>
+        <td><code>{{ ev.sha256[:16] }}...</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <script>
+    function filterSev(sev) {
+      document.querySelectorAll('.finding-row, .finding-card').forEach(function(el) {
+        el.style.display = (sev === 'ALL' || el.getAttribute('data-sev') === sev) ? '' : 'none';
+      });
+    }
+  </script>
 </body>
 </html>

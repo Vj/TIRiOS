@@ -1,0 +1,23 @@
+# Changelog
+
+## [1.0.0] - 2026-12-07
+### Added
+- **M01 Acquisition (`tir_ios/acquisition/app_identifier.py`)**: IPA, extracted `.app`, source code, OpenAPI spec, installed USB app, and manual acquisition with SHA-256, X.509 signing certificate, provisioning profile, framework, and `.appex` inventory.
+- **M02/M10/M11 Source & Binary Scanners (`tir_ios/modules/sast/`)**: Mach-O (`lief`) protections including W^X segments, `@rpath`, debug symbols, recursive dylib inspection; Swift/Obj-C checks; `Info.plist`, ATS, entitlements, `LSApplicationQueriesSchemes`, and `PrivacyInfo.xcprivacy`.
+- **M03 Privacy & Permissions (`tir_ios/modules/sast/permissions_auditor.py`)**: Permission necessity, impact, background modes, tracker SDK detection, and shared `PrivacyInfo.xcprivacy` parser.
+- **M13 Supply Chain & SBOM (`tir_ios/modules/sast/dependency_scanner.py`)**: Framework/CocoaPods/SPM/Carthage lockfile parsing, offline advisory matching (`tir_ios/rules/advisories.json`), `tirios advisories update`, and CycloneDX 1.5 / SPDX 2.3 SBOM generation.
+- **M08 API Analyzer (`tir_ios/modules/api/api_analyzer.py`)**: JSON/YAML OpenAPI inspection, JWT/CORS/HSTS/Cache-Control/OAuth/error-disclosure checks, XXE-safe Burp Suite XML ingestion, AASA Universal Link validation, and authorized endpoint verification.
+- **M14/M16 Test Case Library (`tir_ios/testcases/`) & Profiles (`tir_ios/profiles/`)**: 9 synchronized assessment profiles (`quick`, `standard`, `comprehensive`, `jailbroken`, `non-jailbroken`, `api-focused`, `privacy-focused`, `retest`, `custom`) with capability-gated `TestCaseLibrary` evaluation.
+- **M15 Orchestrator (`tir_ios/core/orchestrator.py`)**: End-to-end automated assessment runner, `doctor`, redacting audit logs, SHA-verified pre-DAST checkpoint resume, online AASA verification, and `interactive` CLI (`tirios` / `tir-ios`).
+- **M17 Evidence Engine (`tir_ios/evidence/`)**: SHA-256 integrity hashing, redaction, finding linkage, `verify_integrity()`, `verify_evidence_zip()`, and Evidence ZIP export.
+- **M18/M20 Correlation, Retesting & Posture Comparison (`tir_ios/validation/`)**: Cross-phase correlation with suppression allowlists, baseline-vs-current retest comparison, and app version posture diffing (`tirios compare`).
+- **M19 Assistant (`tir_ios/intelligence/assistant.py`)**: Deterministic offline attack-path correlation, attack-surface mapping, and optional redacted external AI prompt preparation.
+- **Section 9 SQLite Store (`tir_ios/database/store.py`)**: SQLite schema v3 (`SCHEMA_VERSION = 3`) with in-place v1/v2->v3 migration, `finding_status_history` audit trail (12 lifecycle statuses + actor/notes/timestamp), WAL mode, integrity verification, and atomic `sqlite3.Connection.backup()`.
+- **Section 8 Exporters (`tir_ios/reporting/exporters.py`)**: JSON, CSV, SBOM, interactive HTML (with `Error` status & `Evidence` Yes/No/Partial matrix), WeasyPrint PDF, Executive Summary (HTML/PDF), Evidence Appendix (HTML/PDF), Retest (HTML/PDF with `Retest pending`), and Version Comparison HTML reports.
+- **GAP 01–10 Completeness**: Source-to-binary symbol attribution, dedicated 11-category storage engine (`assess_storage_container`), device/runtime CLI (`device inspect`, `device capabilities`, `runtime monitor`, `runtime analyze`), dual raw/redacted evidence custody (`evidence list/verify/export`), OWASP ZAP + traffic-to-template generation, authorized multi-role API verification (`--test-accounts`), non-auto-fixed retesting, suppression expiry, transitive SBOM graph + `tirios sbom generate`, and expanded version `compare`.
+- **Interactive Dashboard (`tir_ios/dashboard/server.py`)**: Local SQLite-backed web UI protected by `X-TIRiOS-Token` CSRF tokens, workspace root path confinement, request size limits, and security headers.
+- **Prebuilt Frida Agents & Helper Scripts (`scripts/`, `tir_ios/modules/dast/agents/`)**: `audit_agent.js`, `resilience_agent.js`, `network_observer.js`, `ios_entitlements_diff.py`, `ios_recon_extractor.py`, `ios_privacy_manifest_audit.py`.
+
+### Hardened & Consolidated
+- **Archive & Subprocess Hardening**: Enforced ZIP bomb limits (entry count, uncompressed bytes, compression ratio), symlink rejection, `CFBundleExecutable` path traversal checks, and validated UDID / bundle ID / engagement ID inputs.
+- **Consolidated Root & Test Suite**: Moved root sample outputs into `samples/`, added [RELEASE_MANIFEST.json](RELEASE_MANIFEST.json), removed redundant prototype notes/dependency lists, refactored helper scripts to use public library APIs, and organized automated checks under `tests/unit/`, `tests/integration/`, `tests/regression/`, and `tests/fixtures/`.

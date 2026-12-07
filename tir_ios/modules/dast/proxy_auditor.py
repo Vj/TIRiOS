@@ -1,11 +1,15 @@
 import json
+import logging
+import os
 from pathlib import Path
 import re
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
+
+logger = logging.getLogger(__name__)
 
 
 QUERY_LEAK_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] = {
@@ -42,11 +46,15 @@ class ProxyTrafficAuditor:
         self,
         output_json_path: Path | None = None,
         registry: RuleRegistry | None = None,
+        target_domains: Optional[Iterable[str]] = None,
     ):
         self.output_json_path = Path(output_json_path) if output_json_path else None
         self.registry = registry or RuleRegistry.default()
+        self.target_domains = tuple(d.lower().lstrip(".") for d in target_domains) if target_domains else None
         self._findings: List[Finding] = []
-        self._seen: Set[Tuple[str, str]] = set()
+        self._seen: Set[Tuple[str, str, str]] = set()
+        self._observed_endpoints: List[Dict[str, str]] = []
+        self._seen_endpoints: Set[Tuple[str, str, str, str]] = set()
 
     # --- mitmproxy Addon Event Hooks ---
 
@@ -60,7 +68,7 @@ class ProxyTrafficAuditor:
             context = getattr(data, "context", None)
             client_conn = getattr(context, "client", None)
             sni = getattr(client_conn, "sni", None) or ""
-            if not sni or self._is_apple_domain(sni):
+            if not sni or not self._is_in_scope(sni):
                 return
 
             self._add_unique(
@@ -71,8 +79,8 @@ class ProxyTrafficAuditor:
                     "without triggering certificate or SPKI public-key pinning failure."
                 ),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("tls_established_client inspection failed: %s", exc)
 
     def request(self, flow: object) -> None:
         """Inspects outgoing HTTP(S) request URLs and query parameters for data exposure."""
@@ -82,12 +90,35 @@ class ProxyTrafficAuditor:
                 return
 
             host = getattr(req, "pretty_host", "") or ""
-            if not host or self._is_apple_domain(host):
+            if not host or not self._is_in_scope(host):
                 return
 
             scheme = getattr(req, "scheme", "https")
+            method = str(getattr(req, "method", "GET")).upper()
             path = getattr(req, "path", "/").split("?")[0]
             endpoint = f"{scheme}://{host}{path}"
+
+            ep_key = (method, scheme, host, path)
+            if ep_key not in self._seen_endpoints:
+                self._seen_endpoints.add(ep_key)
+                headers = getattr(req, "headers", {}) or {}
+                has_auth = any(str(k).lower() in {"authorization", "x-api-key", "cookie"} for k in headers.keys())
+                has_cookie = any(str(k).lower() == "cookie" for k in headers.keys())
+                query = getattr(req, "query", None)
+                param_names = sorted(str(k) for k in query.keys()) if query else []
+                self._observed_endpoints.append(
+                    {
+                        "method": method,
+                        "scheme": scheme,
+                        "host": host,
+                        "path": path,
+                        "url": endpoint,
+                        "auth_header_present": str(has_auth).lower(),
+                        "has_cookie": str(has_cookie).lower(),
+                        "parameters": ",".join(param_names),
+                        "is_auth_flow": str(any(t in path.lower() for t in ("/login", "/signin", "/token", "/oauth", "/auth", "/logout"))).lower(),
+                    }
+                )
 
             # 1. Check for unencrypted cleartext HTTP requests
             if scheme.lower() == "http":
@@ -105,8 +136,77 @@ class ProxyTrafficAuditor:
                 for key, val in query.items():
                     decoded_val = unquote(str(val))
                     self._inspect_query_param(endpoint, str(key), decoded_val)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("request inspection failed: %s", exc)
+
+    def response(self, flow: object) -> None:
+        """Inspects HTTP(S) responses for insecure redirects, permissive CORS, and error disclosure."""
+        try:
+            req = getattr(flow, "request", None)
+            resp = getattr(flow, "response", None)
+            if req is None or resp is None:
+                return
+
+            host = getattr(req, "pretty_host", "") or ""
+            if not host or not self._is_in_scope(host):
+                return
+
+            scheme = getattr(req, "scheme", "https")
+            path = getattr(req, "path", "/").split("?")[0]
+            endpoint = f"{scheme}://{host}{path}"
+            status_code = int(getattr(resp, "status_code", 200))
+            headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", {}) or {}).items()}
+
+            location_hdr = headers.get("location", "")
+            if 300 <= status_code < 400 and location_hdr.lower().startswith("http://"):
+                self._add_unique(
+                    rule_id="TIR-IOS-DAST-021",
+                    location=endpoint,
+                    evidence=f"HTTP {status_code} redirect downgrades to cleartext Location: {location_hdr}",
+                    title_suffix="(Insecure HTTP Redirect)",
+                    severity_override=Severity.HIGH,
+                )
+
+            if headers.get("access-control-allow-origin") == "*":
+                self._add_unique(
+                    rule_id="TIR-IOS-API-004",
+                    location=endpoint,
+                    evidence="Server response includes Access-Control-Allow-Origin: *",
+                    title_suffix="(Permissive CORS)",
+                )
+
+            body_text = str(getattr(resp, "text", "") or "")[:4096]
+            if any(m in body_text.lower() for m in ("traceback (most recent call last)", "stacktrace", "sqlstate[")):
+                self._add_unique(
+                    rule_id="TIR-IOS-API-005",
+                    location=endpoint,
+                    evidence=f"Verbose internal error/stack trace exposed in HTTP {status_code} response.",
+                    title_suffix="(Verbose Error Disclosure)",
+                )
+
+            if any(tok in path.lower() for tok in ("/login", "/signin", "/token", "/otp", "/auth")) and status_code in (200, 401, 403):
+                rate_headers = {"x-ratelimit-limit", "ratelimit-limit", "retry-after", "x-rate-limit-limit"}
+                if not rate_headers.intersection(headers.keys()):
+                    self._add_unique(
+                        rule_id="TIR-IOS-API-004",
+                        location=endpoint,
+                        evidence=f"Auth endpoint '{path}' responded HTTP {status_code} without standard rate-limit headers.",
+                        title_suffix="(Missing Rate-Limit Headers)",
+                    )
+
+            set_cookie = headers.get("set-cookie", "")
+            if set_cookie and scheme.lower() == "https":
+                sc_l = set_cookie.lower()
+                if "httponly" not in sc_l or "secure" not in sc_l:
+                    self._add_unique(
+                        rule_id="TIR-IOS-API-004",
+                        location=endpoint,
+                        evidence=f"Set-Cookie header on auth/API response missing HttpOnly or Secure attribute: {set_cookie[:80]}",
+                        title_suffix="(Insecure Cookie Attributes)",
+                        severity_override=Severity.LOW,
+                    )
+        except Exception as exc:
+            logger.debug("response inspection failed: %s", exc)
 
     def done(self) -> None:
         """Flushes collected findings to JSON when mitmproxy exits."""
@@ -146,9 +246,28 @@ class ProxyTrafficAuditor:
     def get_findings(self) -> List[Finding]:
         return list(self._findings)
 
+    def get_observed_endpoints(self) -> List[Dict[str, str]]:
+        return list(self._observed_endpoints)
+
     def export_findings(self, out_path: Path) -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"findings": [f.to_dict() for f in self._findings]}
+        payload = {
+            "metadata": {
+                "app_name": "ProxyTrafficCapture",
+                "bundle_id": "Unknown",
+                "bundle_version": "Dynamic",
+                "min_os_version": "Unknown",
+                "architectures": [],
+                "total_findings": len(self._findings),
+            },
+            "observed_endpoints": self._observed_endpoints,
+            "traffic_summary": {
+                "total_unique_endpoints": len(self._observed_endpoints),
+                "auth_flows": [e["url"] for e in self._observed_endpoints if e.get("is_auth_flow") == "true"],
+                "cookies_observed": [e["url"] for e in self._observed_endpoints if e.get("has_cookie") == "true"],
+            },
+            "findings": [f.to_dict() for f in self._findings],
+        }
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
     def _add_unique(
@@ -173,6 +292,14 @@ class ProxyTrafficAuditor:
             )
         )
 
+    def _is_in_scope(self, host: str) -> bool:
+        if self._is_apple_domain(host):
+            return False
+        if not self.target_domains:
+            return True
+        lower = host.lower().strip(".")
+        return any(lower == d or lower.endswith(f".{d}") for d in self.target_domains)
+
     @staticmethod
     def _is_apple_domain(host: str) -> bool:
         lower = host.lower().strip(".")
@@ -186,4 +313,4 @@ class ProxyTrafficAuditor:
 
 
 # Entry point when invoked directly via `mitmdump -s tir_ios/modules/dast/proxy_auditor.py`
-addons = [ProxyTrafficAuditor(output_json_path=Path("proxy_findings.json"))]
+addons = [ProxyTrafficAuditor(output_json_path=Path(os.environ.get("TIRIOS_PROXY_OUTPUT", "proxy_findings.json")))]

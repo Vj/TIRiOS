@@ -1,0 +1,37 @@
+{
+  "product": "TIRiOS",
+  "title": "TIRiOS - Enterprise iOS Application Security Assessment & Penetration Testing Platform",
+  "version": "1.0.0",
+  "schema_version": 3,
+  "entry_points": {
+    "cli": ["tirios", "tir-ios"]
+  },
+  "profiles": [
+    "quick",
+    "standard",
+    "comprehensive",
+    "jailbroken",
+    "non-jailbroken",
+    "api-focused",
+    "privacy-focused",
+    "retest",
+    "custom"
+  ],
+  "security_hardening_controls": [
+    "ZIP-Slip path traversal rejection, symlink blocking, 10k entry cap, 512MB uncompressed cap, and 100x compression-ratio bomb protection in IPAWorkspace",
+    "CFBundleExecutable path-traversal validation in both IPAWorkspace and extracted .app directory handling",
+    "Regex-validated engagement_id, UDID, and bundle_id parameters without shell interpolation",
+    "XXE-hardened Burp XML parsing (DTD/ENTITY declaration blocking) and 5MB bounded advisory feed schema validation",
+    "X-TIRiOS-Token CSRF protection, workspace root confinement, 1MB body limit, and CSP/nosniff/DENY headers on the local dashboard",
+    "Automatic secret redaction in audit logs and EvidenceManager storage, plus SHA-256 chain-of-custody verification for evidence folders and ZIP packages",
+    "SQLite v2 schema with in-place v1->v2 migration, WAL journaling, foreign-key integrity checks, and atomic backup export",
+    "Capability-gated OWASP MASVS/MASTG test case evaluation to eliminate unverified false-Passed statuses"
+  ],
+  "artifacts_and_directories": {
+    "package_root": "tir_ios",
+    "scripts": "scripts",
+    "samples": "samples",
+    "docs": "docs",
+    "tests": "tests"
+  }
+}

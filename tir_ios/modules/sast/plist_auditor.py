@@ -40,6 +40,7 @@ class PlistAuditor:
         findings.extend(self._audit_url_schemes())
         findings.extend(self._audit_permissions())
         findings.extend(self._audit_entitlements())
+        findings.extend(self._audit_file_sharing_and_extensions())
         return findings
 
     def _audit_ats(self) -> List[Finding]:
@@ -72,11 +73,11 @@ class PlistAuditor:
                 if not isinstance(cfg, dict):
                     continue
                 insecure_flags = []
-                if cfg.get("NSExceptionAllowsInsecureHTTPLoads") is True:
+                if cfg.get("NSExceptionAllowsInsecureHTTPLoads") is True or cfg.get("NSTemporaryExceptionAllowsInsecureHTTPLoads") is True:
                     insecure_flags.append("NSExceptionAllowsInsecureHTTPLoads=true")
-                if cfg.get("NSExceptionRequiresForwardSecrecy") is False:
+                if cfg.get("NSExceptionRequiresForwardSecrecy") is False or cfg.get("NSTemporaryExceptionRequiresForwardSecrecy") is False:
                     insecure_flags.append("NSExceptionRequiresForwardSecrecy=false")
-                min_tls = cfg.get("NSExceptionMinimumTLSVersion", "")
+                min_tls = cfg.get("NSExceptionMinimumTLSVersion") or cfg.get("NSTemporaryExceptionMinimumTLSVersion") or ""
                 if min_tls in {"TLSv1.0", "TLSv1.1"}:
                     insecure_flags.append(f"NSExceptionMinimumTLSVersion={min_tls}")
 
@@ -95,11 +96,15 @@ class PlistAuditor:
     def _audit_url_schemes(self) -> List[Finding]:
         results: List[Finding] = []
         url_types = self.info_plist.get("CFBundleURLTypes", [])
+        if not isinstance(url_types, list):
+            return results
         schemes: List[str] = []
 
         for entry in url_types:
             if isinstance(entry, dict):
-                schemes.extend(entry.get("CFBundleURLSchemes", []))
+                entry_schemes = entry.get("CFBundleURLSchemes")
+                if isinstance(entry_schemes, list):
+                    schemes.extend(str(s) for s in entry_schemes if s)
 
         if schemes:
             results.append(
@@ -107,6 +112,18 @@ class PlistAuditor:
                     rule_id="TIR-IOS-SAST-013",
                     location=f"{self.location} -> CFBundleURLTypes",
                     evidence=f"Registered schemes: {', '.join(schemes)}",
+                )
+            )
+
+        queried = self.info_plist.get("LSApplicationQueriesSchemes", [])
+        if isinstance(queried, list) and queried:
+            q_str = ", ".join(str(s) for s in queried)
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-013",
+                    location=f"{self.location} -> LSApplicationQueriesSchemes",
+                    evidence=f"App queries external URL schemes (IPC / installed-app discovery): {q_str}",
+                    title_suffix="(LSApplicationQueriesSchemes)",
                 )
             )
         return results
@@ -142,6 +159,61 @@ class PlistAuditor:
                     evidence="get-task-allow = true (allows debugger attachment and container inspection on non-jailbroken devices).",
                 )
             )
+
+        risky_entitlements: List[str] = []
+        keychain_groups = entitlements.get("keychain-access-groups", [])
+        if isinstance(keychain_groups, list) and any("*" in str(g) for g in keychain_groups):
+            risky_entitlements.append("keychain-access-groups contains wildcard (*)")
+        assoc_domains = entitlements.get("com.apple.developer.associated-domains", [])
+        if isinstance(assoc_domains, list) and any("*" in str(d) for d in assoc_domains):
+            risky_entitlements.append("associated-domains contains wildcard (*)")
+        if entitlements.get("aps-environment") == "development":
+            risky_entitlements.append("aps-environment=development")
+        if risky_entitlements:
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-032",
+                    location=f"Payload/{self.app_dir.name}/embedded.mobileprovision (Entitlements)",
+                    evidence="; ".join(risky_entitlements),
+                )
+            )
+
+        app_groups = entitlements.get("com.apple.security.application-groups", [])
+        if isinstance(app_groups, list) and app_groups:
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-033",
+                    location=f"Payload/{self.app_dir.name}/embedded.mobileprovision (Entitlements)",
+                    evidence=f"Shared App Groups configured: {', '.join(str(g) for g in app_groups)}",
+                )
+            )
+        return results
+
+    def _audit_file_sharing_and_extensions(self) -> List[Finding]:
+        results: List[Finding] = []
+        if self.info_plist.get("UIFileSharingEnabled") is True or self.info_plist.get("LSSupportsOpeningDocumentsInPlace") is True:
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-034",
+                    location=self.location,
+                    evidence=(
+                        f"UIFileSharingEnabled={self.info_plist.get('UIFileSharingEnabled')}, "
+                        f"LSSupportsOpeningDocumentsInPlace={self.info_plist.get('LSSupportsOpeningDocumentsInPlace')}"
+                    ),
+                )
+            )
+
+        plugins_dir = self.app_dir / "PlugIns"
+        if plugins_dir.is_dir():
+            appex_names = sorted(p.name for p in plugins_dir.glob("*.appex"))
+            if appex_names:
+                results.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-SAST-033",
+                        location=f"Payload/{self.app_dir.name}/PlugIns",
+                        evidence=f"Bundled app extensions (.appex): {', '.join(appex_names)}",
+                    )
+                )
         return results
 
     def _extract_entitlements_dict(self) -> Dict[str, Any]:

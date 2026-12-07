@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TIRiOS v1.0.0 Evidence Appendix - {{ metadata.app_name }}</title>
+  <style>
+    @page { size: A4; margin: 18mm 16mm; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; font-size: 9pt; margin: 0; padding: 16px; }
+    .banner { background: #0f172a; color: #f8fafc; padding: 16px 20px; border-radius: 6px; border-left: 6px solid #38bdf8; margin-bottom: 16px; }
+    .banner h1 { margin: 0 0 4px 0; font-size: 16pt; }
+    .ev-card { border: 1px solid #cbd5e1; border-radius: 5px; margin-bottom: 12px; break-inside: avoid; }
+    .ev-head { background: #f1f5f9; padding: 6px 10px; border-bottom: 1px solid #cbd5e1; font-weight: 600; }
+    .ev-body { padding: 8px 10px; }
+    .code { background: #f8fafc; border: 1px solid #e2e8f0; padding: 6px; font-family: Consolas, monospace; font-size: 8pt; white-space: pre-wrap; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <h1>TIRiOS Evidence Appendix</h1>
+    <div>Engagement: {{ metadata.engagement_id or "N/A" }} | Application: {{ metadata.app_name }} (<code>{{ metadata.bundle_id }}</code> v{{ metadata.bundle_version }})</div>
+  </div>
+  {% if evidence_items %}
+    {% for ev in evidence_items %}
+    <div class="ev-card">
+      <div class="ev-head">
+        <code>{{ ev.evidence_id }}</code> &mdash; Finding: <code>{{ ev.finding_id }}</code> (Test Case: <code>{{ ev.testcase_id }}</code>)
+      </div>
+      <div class="ev-body">
+        <div><strong>Engagement:</strong> <code>{{ ev.engagement_id or metadata.engagement_id or "N/A" }}</code> | <strong>Source:</strong> {{ ev.source or "TIRiOS" }} | <strong>Type:</strong> {{ ev.artifact_type }} | <strong>Timestamp:</strong> {{ ev.timestamp }}</div>
+        <div><strong>Redacted Copy:</strong> {{ ev.redacted }} | <strong>Verification Status:</strong> {{ ev.verification_status or "Verified" }} | <strong>Stored Path:</strong> <code>{{ ev.redacted_file_path or ev.file_path }}</code></div>
+        <div><strong>Original SHA-256:</strong> <code>{{ ev.sha256 }}</code>{% if ev.redacted_sha256 %} | <strong>Redacted SHA-256:</strong> <code>{{ ev.redacted_sha256 }}</code>{% endif %}</div>
+        <div><strong>Description:</strong> {{ ev.description }}</div>
+        <div class="code">{{ ev.content_preview }}</div>
+      </div>
+    </div>
+    {% endfor %}
+  {% else %}
+    <p>No evidence items recorded for this assessment.</p>
+  {% endif %}
+</body>
+</html>

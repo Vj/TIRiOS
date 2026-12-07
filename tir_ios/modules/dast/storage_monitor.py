@@ -1,17 +1,19 @@
 import hashlib
+import os
 from pathlib import Path
 import plistlib
 import re
 import shutil
 import sqlite3
 import tempfile
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pymobiledevice3.services.house_arrest import HouseArrestService
 
 from tir_ios.core.device_bridge import IOSDeviceBridge
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
+from tir_ios.modules.dast.keychain_auditor import KeychainAndSnapshotAuditor
 
 
 PLAINTEXT_STORAGE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] = {
@@ -21,8 +23,8 @@ PLAINTEXT_STORAGE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] =
     ),
     "Plaintext Password / Secret Key-Value": (
         re.compile(
-            r"(?i)(?:password|passwd|pwd|secret|access_token|refresh_token|auth_token|api_key|pin_code)"
-            r"\s*[:=]\s*['\"]?([A-Za-z0-9+/=_\-!@#$%^&*]{6,128})['\"]?"
+            r"(?i)(?:password|passwd|pwd|secret|access_token|refresh_token|auth_token|session_token|api_key|pin_code)"
+            r"['\"]?\s*[:=]\s*['\"]?([A-Za-z0-9+/=_\-!@#$%^&*]{6,128})['\"]?"
         ),
         Severity.HIGH,
     ),
@@ -50,8 +52,8 @@ class SandboxStorageMonitor:
 
     def __init__(
         self,
-        bridge: IOSDeviceBridge,
-        bundle_id: str,
+        bridge: Optional[IOSDeviceBridge] = None,
+        bundle_id: str = "Unknown",
         registry: RuleRegistry | None = None,
     ):
         self.bridge = bridge
@@ -60,6 +62,7 @@ class SandboxStorageMonitor:
         self._work_dir = Path(tempfile.mkdtemp(prefix="tir_ios_sandbox_"))
         self._baseline_hashes: Dict[str, str] = {}
         self._seen_findings: Set[Tuple[str, str, str]] = set()
+        self._pulled_via_afc: bool = False
 
     def capture_baseline(self) -> Dict[str, str]:
         """Pulls the initial sandbox container and records SHA-256 digests of existing files."""
@@ -94,8 +97,14 @@ class SandboxStorageMonitor:
                     has_sensitive_data = True
                     findings.extend(storage_findings)
 
-            # Check NSURLIsExcludedFromBackupKey for sensitive files inside backup-eligible folders
-            if has_sensitive_data and self._is_backup_eligible(rel_path):
+            # Check NSURLIsExcludedFromBackupKey for sensitive files inside backup-eligible folders.
+            # AFC transfers (HouseArrestService) do not mirror iOS extended attributes onto the host,
+            # so only assert missing exclusion when local xattrs are actually verifiable.
+            if (
+                has_sensitive_data
+                and self._is_backup_eligible(rel_path)
+                and self._can_verify_backup_xattr()
+            ):
                 if not self._is_excluded_from_backup(local_file, rel_path):
                     findings.append(self._build_backup_finding(rel_path))
 
@@ -116,9 +125,12 @@ class SandboxStorageMonitor:
         Connects via HouseArrestService ('VendContainer' for debuggable apps or
         'VendDocuments' fallback) and mirrors the sandbox container locally.
         """
+        if self.bridge is None:
+            raise RuntimeError("IOSDeviceBridge is required to pull a live device container.")
         if destination.exists():
             shutil.rmtree(destination)
         destination.mkdir(parents=True, exist_ok=True)
+        self._pulled_via_afc = True
 
         try:
             with HouseArrestService(lockdown=self.bridge.lockdown, bundle_id=self.bundle_id, cmd="VendContainer") as afc:
@@ -184,7 +196,7 @@ class SandboxStorageMonitor:
     def _dump_sqlite_text(db_path: Path) -> str:
         """Reads all user tables from a SQLite/CoreData database in read-only mode."""
         lines: List[str] = []
-        uri = f"file:{db_path.as_posix()}?mode=ro"
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             cursor = conn.cursor()
             tables = [
@@ -218,13 +230,19 @@ class SandboxStorageMonitor:
             lines.append(f'{prefix} = "{obj}"')
         return "\n".join(lines)
 
+    def _can_verify_backup_xattr(self) -> bool:
+        return (
+            not self._pulled_via_afc
+            and hasattr(os, "listxattr")
+            and hasattr(os, "getxattr")
+        )
+
     def _is_excluded_from_backup(self, local_file: Path, rel_path: str) -> bool:
         """
         Checks NSURLIsExcludedFromBackupKey via extended attributes
         ('com.apple.MobileBackup') or Apple's backup exclusion plist metadata.
         """
         try:
-            import os
             if hasattr(os, "listxattr") and hasattr(os, "getxattr"):
                 attrs = os.listxattr(local_file)
                 if "com.apple.MobileBackup" in attrs:
@@ -237,7 +255,6 @@ class SandboxStorageMonitor:
         # Fallback: check if parent directory itself carries the backup exclusion xattr
         parent = local_file.parent
         try:
-            import os
             if hasattr(os, "getxattr"):
                 val = os.getxattr(parent, "com.apple.MobileBackup")
                 if val in {b"1", b"\x01", b"true"}:
@@ -279,9 +296,169 @@ class SandboxStorageMonitor:
         for path in root_dir.rglob("*"):
             if path.is_file():
                 rel = path.relative_to(root_dir).as_posix()
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                hashes[rel] = digest
+                digest = hashlib.sha256()
+                with open(path, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        digest.update(chunk)
+                hashes[rel] = digest.hexdigest()
         return hashes
+
+    @staticmethod
+    def _classify_storage_location(rel_path: str, file_path: Path) -> str:
+        norm = rel_path.replace("\\", "/").lstrip("/")
+        lower = norm.lower()
+        if "snapshots" in lower or lower.endswith((".png", ".jpg", ".ktx")) and "snapshot" in lower:
+            return "Screenshots"
+        if norm.startswith("Library/Preferences") and lower.endswith(".plist"):
+            return "UserDefaults"
+        if lower.endswith((".sqlite", ".sqlite3", ".db", ".momd")) and ("coredata" in lower or "application support" in lower):
+            return "Core Data"
+        if lower.endswith((".sqlite", ".sqlite3", ".db", ".realm")):
+            return "SQLite"
+        if norm.startswith("Library/Caches"):
+            return "Cache"
+        if norm.startswith("tmp") or norm.startswith("Library/tmp"):
+            return "Temporary Files"
+        if lower.endswith(".log") or "/logs/" in f"/{lower}":
+            return "Logs"
+        return "Application Files"
+
+    def assess_storage_container(
+        self,
+        container_root: Path,
+        keychain_entries: Optional[List[Dict[str, Any]]] = None,
+        pasteboard_events: Optional[List[Dict[str, Any]]] = None,
+        snapshot_events: Optional[List[Dict[str, Any]]] = None,
+        post_logout_dir: Optional[Path] = None,
+        post_expiry_dir: Optional[Path] = None,
+        post_termination_dir: Optional[Path] = None,
+        app_group_dirs: Optional[List[Path]] = None,
+        secure_enclave_used: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """
+        GAP 03: Comprehensive Keychain & iOS local storage assessment across all 11+
+        storage categories. Distinguishes neutral discovered location inventory from
+        demonstrated security weaknesses.
+        """
+        root = Path(container_root)
+        discovered_locations: List[Dict[str, Any]] = []
+        findings: List[Finding] = []
+
+        def _scan_root(scan_dir: Path, label_prefix: str = "AppSandbox") -> None:
+            if not scan_dir.is_dir():
+                return
+            for p in sorted(scan_dir.rglob("*")):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(scan_dir).as_posix()
+                loc_cat = "Shared App Group" if label_prefix != "AppSandbox" else self._classify_storage_location(rel, p)
+                raw_head = b""
+                try:
+                    with open(p, "rb") as fh:
+                        raw_head = fh.read(32)
+                except OSError:
+                    continue
+                is_plaintext_sqlite = raw_head.startswith(b"SQLite format 3\x00")
+                backup_excluded = self._is_excluded_from_backup(p, rel) if os.name != "nt" else None
+                discovered_locations.append(
+                    {
+                        "category": loc_cat,
+                        "location": f"{label_prefix}/{rel}",
+                        "size_bytes": p.stat().st_size,
+                        "unencrypted_sqlite": is_plaintext_sqlite,
+                        "backup_eligible": self._is_backup_eligible(rel),
+                        "backup_excluded": backup_excluded,
+                    }
+                )
+                if self._is_inspectable(p):
+                    file_findings = self._scan_sandbox_file(p, rel if label_prefix == "AppSandbox" else f"{label_prefix}/{rel}")
+                    for f in file_findings:
+                        if loc_cat in {"Cache", "Temporary Files"}:
+                            f.evidence = f"[{loc_cat} retention] {f.evidence}"
+                        findings.append(f)
+
+                if loc_cat == "Screenshots" and p.stat().st_size > 0:
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-DAST-005",
+                            location=f"{label_prefix}/{rel}",
+                            evidence=f"Persisted application background snapshot found ({p.stat().st_size} bytes).",
+                            title_suffix="(Persisted UI Snapshot)",
+                        )
+                    )
+
+        _scan_root(root, "AppSandbox")
+        for idx, grp_dir in enumerate(app_group_dirs or [], start=1):
+            _scan_root(Path(grp_dir), label_prefix=f"AppGroup-{idx}")
+
+        if keychain_entries is not None or snapshot_events is not None:
+            kc = KeychainAndSnapshotAuditor(self.registry)
+            if keychain_entries:
+                for entry in keychain_entries:
+                    discovered_locations.append(
+                        {
+                            "category": "Keychain",
+                            "location": f"iOS Keychain ({entry.get('svce') or entry.get('kSecAttrService') or 'default'})",
+                            "accessibility": entry.get("pdmn") or entry.get("kSecAttrAccessible") or "unset",
+                        }
+                    )
+                kc.audit_keychain_dump(keychain_entries)
+            for ev in snapshot_events or []:
+                discovered_locations.append({"category": "Screenshots", "location": ev.get("location", "UIWindow")})
+                kc.process_frida_payload(ev)
+            findings.extend(kc.get_findings())
+
+        for pb in pasteboard_events or []:
+            discovered_locations.append({"category": "Clipboard", "location": pb.get("location", "UIPasteboard")})
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-DAST-013",
+                    location=pb.get("location", "UIPasteboard"),
+                    evidence=pb.get("evidence", "Sensitive string written to global UIPasteboard."),
+                )
+            )
+
+        for lifecycle_label, ldir in (
+            ("Post-Logout Retention", post_logout_dir),
+            ("Post-Session-Expiry Retention", post_expiry_dir),
+            ("Post-Termination Retention", post_termination_dir),
+        ):
+            if ldir and Path(ldir).is_dir():
+                from tir_ios.modules.dast.session_auditor import SessionLifecycleAuditor
+
+                lf_findings = SessionLifecycleAuditor(self.registry).audit_post_logout_storage(Path(ldir))
+                for lf in lf_findings:
+                    lf.evidence = f"[{lifecycle_label}] {lf.evidence}"
+                    lf.title = f"{lf.title} ({lifecycle_label})"
+                    findings.append(lf)
+
+        if secure_enclave_used is False and keychain_entries:
+            discovered_locations.append(
+                {
+                    "category": "Keychain",
+                    "location": "Secure Enclave",
+                    "secure_enclave_indicated": False,
+                }
+            )
+
+        if any(loc.get("backup_eligible") for loc in discovered_locations):
+            discovered_locations.append(
+                {
+                    "category": "Backups",
+                    "location": "iCloud / Finder Backup Eligible Paths",
+                    "eligible_files": sum(1 for loc in discovered_locations if loc.get("backup_eligible")),
+                }
+            )
+
+        categories_covered = sorted({loc["category"] for loc in discovered_locations})
+        return {
+            "discovered_locations": discovered_locations,
+            "categories_covered": categories_covered,
+            "total_locations_inventoried": len(discovered_locations),
+            "total_weaknesses_confirmed": len(findings),
+            "secure_enclave_indicated": secure_enclave_used,
+            "findings": findings,
+        }
 
     @staticmethod
     def _redact(value: str) -> str:

@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>TIRiOS v1.0.0 Remediation Verification Report</title>
+  <style>
+    @page { size: A4; margin: 18mm 16mm; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #1e293b; font-size: 9.5pt; margin: 0; padding: 16px; }
+    .banner { background: #0f172a; color: #f8fafc; padding: 18px 22px; border-radius: 6px; border-left: 6px solid #22c55e; margin-bottom: 16px; }
+    .banner h1 { margin: 0 0 4px 0; font-size: 16pt; }
+    .kpi { display: table; width: 100%; table-layout: fixed; border-spacing: 8px 0; margin-bottom: 16px; }
+    .card { display: table-cell; border: 1px solid #e2e8f0; border-radius: 5px; padding: 10px; text-align: center; background: #f8fafc; }
+    .card .num { font-size: 15pt; font-weight: 700; display: block; }
+    .card .lbl { font-size: 7.5pt; text-transform: uppercase; color: #475569; font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 16px; font-size: 8.8pt; }
+    th { background: #0f172a; color: #f8fafc; text-align: left; padding: 6px 8px; }
+    td { padding: 6px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
+    .status-Fixed { color: #15803d; font-weight: 700; }
+    .status-Open { color: #b91c1c; font-weight: 700; }
+    .status-Reopened { color: #991b1b; font-weight: 700; }
+    .status-Partially { color: #b45309; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <div class="banner">
+    <h1>TIRiOS Remediation Verification Report</h1>
+    <div>Baseline: {{ comparison.baseline.bundle_id }} v{{ comparison.baseline.version }} ({{ comparison.baseline.engagement_id or "Baseline" }}) &rarr; Current: v{{ comparison.current.version }} ({{ comparison.current.engagement_id or "Retest" }})</div>
+  </div>
+
+  <div class="kpi">
+    <div class="card"><span class="num">{{ comparison.summary.resolved }}</span><span class="lbl">Verified Fixed</span></div>
+    <div class="card"><span class="num">{{ comparison.summary.retest_pending | default(0) }}</span><span class="lbl">Retest Pending</span></div>
+    <div class="card"><span class="num">{{ comparison.summary.unresolved }}</span><span class="lbl">Unresolved</span></div>
+    <div class="card"><span class="num">{{ comparison.summary.partially_fixed }}</span><span class="lbl">Partially Fixed</span></div>
+    <div class="card"><span class="num">{{ comparison.summary.reopened }}</span><span class="lbl">Reopened</span></div>
+    <div class="card"><span class="num">{{ comparison.summary.newly_introduced }}</span><span class="lbl">Newly Introduced</span></div>
+  </div>
+
+  {% for section_title, items in [
+    ("Verified Fixed Findings", comparison.resolved),
+    ("Absent from Scan — Retest Pending Verification", comparison.retest_pending | default([])),
+    ("Unresolved Findings", comparison.unresolved),
+    ("Partially Fixed Findings", comparison.partially_fixed),
+    ("Reopened Findings", comparison.reopened),
+    ("Newly Introduced Findings", comparison.newly_introduced)
+  ] %}
+  <h2>{{ section_title }} ({{ items | length }})</h2>
+  {% if items %}
+  <table>
+    <thead>
+      <tr>
+        <th>Rule ID</th>
+        <th>Severity</th>
+        <th>Status</th>
+        <th>Title</th>
+        <th>Location</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in items %}
+      <tr>
+        <td><code>{{ f.finding_id }}</code></td>
+        <td>{{ f.severity }}</td>
+        <td class="status-{{ f.retest_status.split(' ')[0] }}">{{ f.retest_status }}</td>
+        <td>{{ f.title }}</td>
+        <td><code>{{ f.location }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>None.</p>
+  {% endif %}
+  {% endfor %}
+</body>
+</html>
