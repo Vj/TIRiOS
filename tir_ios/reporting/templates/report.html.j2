@@ -160,12 +160,50 @@
       background: #f8fafc;
       border: 1px solid #e2e8f0;
       border-left: 3px solid #475569;
-      padding: 5px 8px;
+      padding: 6px 9px;
       font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
       font-size: 8pt;
-      word-break: break-all;
+      overflow-wrap: break-word;
+      white-space: pre-wrap;
       margin: 4px 0 6px 0;
     }
+
+    .poc-box {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-left: 3px solid #0284c7;
+      padding: 6px 9px;
+      font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+      font-size: 8pt;
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+      margin: 4px 0 6px 0;
+    }
+
+    .patch-box {
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+      border-left: 3px solid #16a34a;
+      padding: 6px 9px;
+      font-size: 8.5pt;
+      white-space: pre-wrap;
+      margin: 4px 0 6px 0;
+    }
+
+    .count-pill {
+      display: inline-block;
+      background: #e2e8f0;
+      color: #334155;
+      border-radius: 10px;
+      padding: 1px 7px;
+      font-size: 7.5pt;
+      font-weight: 600;
+      margin-left: 6px;
+    }
+
+    details.loc-details { margin: 4px 0 6px 0; }
+    details.loc-details summary { cursor: pointer; color: #0369a1; font-size: 8pt; font-weight: 600; }
+    details.loc-details ul { margin: 4px 0 0 18px; padding: 0; font-size: 7.8pt; }
 
     .filter-bar { margin-bottom: 12px; }
     .filter-bar button {
@@ -217,6 +255,18 @@
       <td class="label">Application SHA-256</td>
       <td colspan="3"><code>{{ metadata.app_sha256 or "N/A" }}</code></td>
     </tr>
+    {% if detected_frameworks %}
+    <tr>
+      <td class="label">Detected Runtime Stack</td>
+      <td colspan="3">{{ detected_frameworks | join(", ") }}</td>
+    </tr>
+    {% endif %}
+    {% if missing_privacy_manifests %}
+    <tr>
+      <td class="label">Missing PrivacyInfo.xcprivacy</td>
+      <td colspan="3"><code>{{ missing_privacy_manifests | join(", ") }}</code></td>
+    </tr>
+    {% endif %}
     <tr>
       <td class="label">Generated At (UTC)</td>
       <td colspan="3">{{ generated_at }}</td>
@@ -249,6 +299,32 @@
   {% endif %}
   {% endif %}
 
+  {% if masvs_matrix %}
+  <h3>OWASP MASVS v2.0 Domain Coverage</h3>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 22%;">MASVS Domain</th>
+        <th style="width: 36%;">Control Area</th>
+        <th style="width: 14%;">Findings</th>
+        <th style="width: 14%;">Max Severity</th>
+        <th style="width: 14%;">Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in masvs_matrix %}
+      <tr>
+        <td><code>{{ m.domain }}</code></td>
+        <td>{{ m.label }}</td>
+        <td>{{ m.findings_count }}</td>
+        <td>{% if m.highest_severity != "None" %}<span class="badge badge-{{ m.highest_severity }}">{{ m.highest_severity }}</span>{% else %}None{% endif %}</td>
+        <td>{{ m.status }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
   {% if findings %}
   <div class="filter-bar">
     <strong>Filter Findings:</strong>
@@ -262,11 +338,12 @@
     <thead>
       <tr>
         <th style="width: 14%;">Rule ID</th>
-        <th style="width: 10%;">Severity</th>
-        <th style="width: 7%;">CVSS</th>
-        <th style="width: 17%;">OWASP MASVS</th>
-        <th style="width: 14%;">Validation</th>
-        <th style="width: 38%;">Finding Title</th>
+        <th style="width: 9%;">Severity</th>
+        <th style="width: 8%;">CVSS 4.0</th>
+        <th style="width: 8%;">Count</th>
+        <th style="width: 16%;">OWASP MASVS</th>
+        <th style="width: 13%;">Validation</th>
+        <th style="width: 32%;">Finding Title</th>
       </tr>
     </thead>
     <tbody>
@@ -275,6 +352,7 @@
         <td><code>{{ f.finding_id }}</code></td>
         <td><span class="badge badge-{{ f.severity }}">{{ f.severity }}</span></td>
         <td>{{ "%.1f"|format(f.cvss_score) }}</td>
+        <td>{{ f.occurrence_count or 1 }}</td>
         <td>{{ f.masvs_category }}</td>
         <td>{{ f.validation_status or "Suspected" }} ({{ f.confidence or "Medium" }})</td>
         <td>{{ f.title }}</td>
@@ -289,23 +367,43 @@
     <div class="finding-header">
       <span class="badge badge-{{ f.severity }}">{{ f.severity }}</span>
       &nbsp;<code>{{ f.finding_id }}</code> — {{ f.title }}
+      {% if (f.occurrence_count or 1) > 1 %}
+      <span class="count-pill">{{ f.occurrence_count }} occurrences</span>
+      {% endif %}
     </div>
     <div class="finding-body">
       <div class="finding-meta">
         <strong>Phase:</strong> {{ f.phase }} &nbsp;|&nbsp;
-        <strong>CVSS:</strong> {{ "%.1f"|format(f.cvss_score) }} {{ f.cvss_vector }} &nbsp;|&nbsp;
+        <strong>CVSS v{{ f.cvss_version or "4.0" }}:</strong> {{ "%.1f"|format(f.cvss_score) }} <code>{{ f.cvss_vector }}</code> &nbsp;|&nbsp;
         <strong>MASVS:</strong> {{ f.masvs_category }} &nbsp;|&nbsp;
         <strong>MASTG:</strong> {{ f.mastg_test_id }} &nbsp;|&nbsp;
         <strong>CWE:</strong> {{ f.cwe or "N/A" }} &nbsp;|&nbsp;
         <strong>Status:</strong> {{ f.validation_status or "Suspected" }} / {{ f.retest_status or "Open" }}
       </div>
       <div><strong>Affected Component / Location:</strong> <code>{{ f.location }}</code></div>
+      {% if f.affected_locations and (f.affected_locations | length) > 1 %}
+      <details class="loc-details">
+        <summary>View all {{ f.affected_locations | length }} affected location(s)</summary>
+        <ul>
+          {% for loc in f.affected_locations %}
+          <li><code>{{ loc }}</code></li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
       {% if f.description %}<div><strong>Description:</strong> {{ f.description }}</div>{% endif %}
+      <div><strong>Observed Evidence:</strong></div>
       <div class="code-box">{{ f.evidence }}</div>
-      {% if f.poc %}<div><strong>POC / Verification:</strong> {{ f.poc }}</div>{% endif %}
+      {% if f.poc %}
+      <div><strong>POC / Verification Steps:</strong></div>
+      <div class="poc-box">{{ f.poc }}</div>
+      {% endif %}
       {% if f.impact %}<div><strong>Impact:</strong> {{ f.impact }} (Likelihood: {{ f.likelihood or "Medium" }})</div>{% endif %}
-      <div><strong>Remediation:</strong> {{ f.remediation }}</div>
-      {% if f.evidence_ids %}<div><strong>Linked Evidence IDs:</strong> <code>{{ f.evidence_ids | join(", ") }}</code></div>{% endif %}
+      <div><strong>Patching Recommendation:</strong></div>
+      <div class="patch-box">{{ f.patching_recommendation or f.remediation }}</div>
+      {% if f.evidence_ids %}
+      <div><strong>Linked Evidence IDs:</strong> <code>{{ f.evidence_ids[:10] | join(", ") }}</code>{% if (f.evidence_ids | length) > 10 %} (+{{ (f.evidence_ids | length) - 10 }} more){% endif %}</div>
+      {% endif %}
     </div>
   </div>
   {% endfor %}
@@ -388,6 +486,14 @@
         <td>{{ ev.timestamp }}</td>
         <td><code>{{ ev.sha256[:16] }}...</code></td>
       </tr>
+      {% if ev.image_data_uri %}
+      <tr>
+        <td colspan="5">
+          <div><strong>Screenshot Preview ({{ ev.evidence_id }}):</strong> {{ ev.description }}</div>
+          <img src="{{ ev.image_data_uri }}" alt="{{ ev.evidence_id }}" style="max-width: 100%; max-height: 360px; margin-top: 6px; border: 1px solid #cbd5e1;" />
+        </td>
+      </tr>
+      {% endif %}
       {% endfor %}
     </tbody>
   </table>

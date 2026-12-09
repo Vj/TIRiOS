@@ -49,10 +49,10 @@
   <h2>3. Priority Risks (Critical &amp; High)</h2>
   {% if priority_findings %}
   <table>
-    <thead><tr><th>Rule ID</th><th>Severity</th><th>Title</th><th>MASVS</th></tr></thead>
+    <thead><tr><th>Rule ID</th><th>Severity</th><th>CVSS 4.0</th><th>Instances</th><th>Title</th><th>MASVS</th></tr></thead>
     <tbody>
       {% for f in priority_findings %}
-      <tr><td><code>{{ f.finding_id }}</code></td><td>{{ f.severity }}</td><td>{{ f.title }}</td><td>{{ f.masvs_category }}</td></tr>
+      <tr><td><code>{{ f.finding_id }}</code></td><td>{{ f.severity }}</td><td>{{ "%.1f"|format(f.cvss_score) }}</td><td>{{ f.occurrence_count or 1 }}</td><td>{{ f.title }}</td><td>{{ f.masvs_category }}</td></tr>
       {% endfor %}
     </tbody>
   </table>

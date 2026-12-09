@@ -1,4 +1,6 @@
-"""M02/M10/M11: Static Swift, Objective-C, and embedded C/C++ scanner + source-to-binary symbol mapper."""
+"""M02/M10/M11: Static Swift, Objective-C, C/C++, Dart/Flutter, and React Native source scanner + symbol mapper."""
+
+from __future__ import annotations
 
 from pathlib import Path
 import re
@@ -76,16 +78,46 @@ SOURCE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity, str, str]] = {
         "Validate URL scheme, host, path, and parameters before routing deep-link actions or authenticating users.",
         "MASVS-PLATFORM-1",
     ),
+    "Flutter TLS Certificate Verification Bypass (badCertificateCallback)": (
+        re.compile(r"badCertificateCallback\s*="),
+        Severity.CRITICAL,
+        "Remove badCertificateCallback overrides that return true; enforce valid TLS chains and SPKI pinning via SecurityContext.",
+        "MASVS-NETWORK-2",
+    ),
+    "Flutter / React Native Cleartext Token or PII Storage": (
+        re.compile(r"(?i)(?:SharedPreferences|sharedPrefs|prefs|AsyncStorage)\.(?:setString|setItem|multiSet)\s*\([^)]*(?:token|password|secret|auth|session|pin|otp)"),
+        Severity.HIGH,
+        "Store authentication tokens and sensitive PII in Keychain (flutter_secure_storage with unlocked_this_device / react-native-keychain), not SharedPreferences or AsyncStorage.",
+        "MASVS-STORAGE-1",
+    ),
+    "Flutter WebView Unrestricted JavaScript or File Access": (
+        re.compile(r"JavaScriptMode\.unrestricted|allowFileAccess\s*:\s*true"),
+        Severity.MEDIUM,
+        "Disable file access and restrict WebView navigation delegates to trusted HTTPS origins before enabling JavaScript.",
+        "MASVS-PLATFORM-2",
+    ),
+    "Flutter LocalAuth Non-Biometric Device Fallback": (
+        re.compile(r"AuthenticationOptions\s*\([^)]*biometricOnly\s*:\s*false"),
+        Severity.LOW,
+        "Enforce biometricOnly: true and bind authentication to Keychain SecAccessControl cryptographic material.",
+        "MASVS-AUTH-2",
+    ),
+    "Hardcoded React Native / Hybrid API Secret": (
+        re.compile(r"(?i)(?:FIREBASE_API_KEY|STRIPE_SECRET|CLIENT_SECRET|PRIVATE_KEY)\s*[:=]\s*[\"'][^\"']{12,}[\"']"),
+        Severity.HIGH,
+        "Remove hardcoded secrets from JS/TS source bundles and fetch short-lived scoped tokens at runtime.",
+        "MASVS-STORAGE-1",
+    ),
 }
 
-SOURCE_EXTENSIONS = {".swift", ".m", ".mm", ".h", ".c", ".cpp"}
+SOURCE_EXTENSIONS = {".swift", ".m", ".mm", ".h", ".c", ".cpp", ".dart", ".js", ".jsx", ".ts", ".tsx"}
 
-_TYPE_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|final|\s)*\b(?:class|struct|actor|enum)\s+([A-Za-z_][A-Za-z0-9_]*)|@implementation\s+([A-Za-z_][A-Za-z0-9_]*)")
-_FUNC_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|static|class|override|mutating|async|\s)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(|^\s*[-+]\s*\([^)]+\)\s*([A-Za-z_][A-Za-z0-9_:]*)")
+_TYPE_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|final|abstract|\s)*\b(?:class|struct|actor|enum)\s+([A-Za-z_][A-Za-z0-9_]*)|@implementation\s+([A-Za-z_][A-Za-z0-9_]*)")
+_FUNC_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|static|class|override|mutating|async|\s)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(|^\s*[-+]\s*\([^)]+\)\s*([A-Za-z_][A-Za-z0-9_:]*)|^\s*(?:Future<[^>]+>|void|async|function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 
 
 class SourceCodeScanner:
-    """M02/M10/M11: Static source-code scanner for Swift and Objective-C projects with symbol attribution."""
+    """M02/M10/M11: Static source-code scanner for Swift, Objective-C, Dart/Flutter, and RN projects."""
 
     def __init__(self, source_dir: Path, registry: RuleRegistry | None = None):
         self.source_dir = Path(source_dir)
@@ -96,10 +128,11 @@ class SourceCodeScanner:
         if not self.source_dir.is_dir():
             return []
         files: List[Path] = []
+        skip_dirs = {"Pods", ".build", "Carthage", "DerivedData", "node_modules", ".dart_tool", "build"}
         for file_path in sorted(self.source_dir.rglob("*")):
             if not file_path.is_file() or file_path.suffix.lower() not in SOURCE_EXTENSIONS:
                 continue
-            if any(part in {"Pods", ".build", "Carthage", "DerivedData"} for part in file_path.parts):
+            if any(part in skip_dirs for part in file_path.parts):
                 continue
             files.append(file_path)
         return files
@@ -122,7 +155,7 @@ class SourceCodeScanner:
                     continue
                 fm = _FUNC_DECL_RE.match(line)
                 if fm:
-                    fn_name = (fm.group(1) or fm.group(2) or "").split(":")[0]
+                    fn_name = (fm.group(1) or fm.group(2) or fm.group(3) or "").split(":")[0]
                     full = f"{cur_type}.{fn_name}" if cur_type else fn_name
                     symbols.append({"symbol": full, "short_name": fn_name, "kind": "function", "file": rel_path, "line": lineno})
         return symbols
@@ -201,7 +234,7 @@ class SourceCodeScanner:
                 else:
                     fm = _FUNC_DECL_RE.match(line)
                     if fm:
-                        cur_func = (fm.group(1) or fm.group(2) or "").rstrip(":")
+                        cur_func = (fm.group(1) or fm.group(2) or fm.group(3) or "").rstrip(":")
 
                 symbol = ".".join(part for part in (cur_type, cur_func) if part) or "<top-level>"
 
@@ -224,6 +257,7 @@ class SourceCodeScanner:
                             poc=f"Inspect {rel_path} line {lineno} ({symbol}): {snippet}",
                         )
                         finding.remediation = remediation
+                        finding.patching_recommendation = remediation
                         finding.masvs_category = masvs
                         findings.append(finding)
         return findings

@@ -24,8 +24,17 @@
     "XXE-hardened Burp XML parsing (DTD/ENTITY declaration blocking) and 5MB bounded advisory feed schema validation",
     "X-TIRiOS-Token CSRF protection, workspace root confinement, 1MB body limit, and CSP/nosniff/DENY headers on the local dashboard",
     "Automatic secret redaction in audit logs and EvidenceManager storage, plus SHA-256 chain-of-custody verification for evidence folders and ZIP packages",
-    "SQLite v2 schema with in-place v1->v2 migration, WAL journaling, foreign-key integrity checks, and atomic backup export",
-    "Capability-gated OWASP MASVS/MASTG test case evaluation to eliminate unverified false-Passed statuses"
+    "SQLite v3 schema with in-place v1/v2->v3 migration, WAL journaling, foreign-key integrity checks, and atomic backup export",
+    "Capability-gated OWASP MASVS/MASTG test case evaluation and FIRST CVSS v4.0 scoring with consolidated POC & patching guidance"
+  ],
+  "standalone_scripts": [
+    "scripts/ios_flutter_audit.py",
+    "scripts/ios_rn_bundle_audit.py",
+    "scripts/ios_firebase_config_audit.py",
+    "scripts/ios_sandbox_offline_audit.py",
+    "scripts/ios_privacy_manifest_audit.py",
+    "scripts/ios_entitlements_diff.py",
+    "scripts/ios_recon_extractor.py"
   ],
   "artifacts_and_directories": {
     "package_root": "tir_ios",

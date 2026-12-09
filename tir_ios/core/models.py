@@ -66,11 +66,15 @@ class Finding:
     evidence: str
     remediation: str
     cvss_vector: str = ""
+    cvss_version: str = "4.0"
     description: str = ""
     affected_component: str = ""
     affected_version: str = ""
     affected_symbol: str = ""
+    affected_locations: List[str] = field(default_factory=list)
+    occurrence_count: int = 1
     poc: str = ""
+    patching_recommendation: str = ""
     impact: str = ""
     likelihood: str = ""
     cwe: str = ""
@@ -94,6 +98,13 @@ class Finding:
     def __post_init__(self) -> None:
         if not self.affected_component:
             self.affected_component = self.location
+        if not self.affected_locations and self.location:
+            self.affected_locations = [self.location]
+        self.occurrence_count = max(1, int(self.occurrence_count or 1), len(self.affected_locations))
+        if self.cvss_vector.startswith("CVSS:3.") and self.cvss_version == "4.0":
+            self.cvss_version = "3.1"
+        elif self.cvss_vector.startswith("CVSS:4."):
+            self.cvss_version = "4.0"
         if not self.fingerprint:
             raw = f"{self.finding_id}|{self.location}|{self.title}".encode("utf-8")
             self.fingerprint = hashlib.sha256(raw).hexdigest()[:16]
@@ -114,6 +125,8 @@ class Finding:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Finding":
+        vec = data.get("cvss_vector", "")
+        inferred_ver = "3.1" if vec.startswith("CVSS:3.") else "4.0"
         return cls(
             finding_id=data["finding_id"],
             title=data["title"],
@@ -125,12 +138,16 @@ class Finding:
             location=data.get("location", ""),
             evidence=data.get("evidence", ""),
             remediation=data.get("remediation", ""),
-            cvss_vector=data.get("cvss_vector", ""),
+            cvss_vector=vec,
+            cvss_version=data.get("cvss_version", inferred_ver),
             description=data.get("description", ""),
             affected_component=data.get("affected_component", data.get("location", "")),
             affected_version=data.get("affected_version", ""),
             affected_symbol=data.get("affected_symbol", ""),
+            affected_locations=list(data.get("affected_locations", [])),
+            occurrence_count=int(data.get("occurrence_count", 1) or 1),
             poc=data.get("poc", ""),
+            patching_recommendation=data.get("patching_recommendation", ""),
             impact=data.get("impact", ""),
             likelihood=data.get("likelihood", ""),
             cwe=data.get("cwe", ""),

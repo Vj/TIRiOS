@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+### Added & Improved
+- **Pure-Python CVSS v4.0 Calculator (`tir_ios/core/cvss4.py`)**: Official FIRST.org CVSS v4.0 macrovector scoring across all 45 rules in `tir_ios/rules/masvs_registry.json`, with `poc_template` verification commands and stack-specific `patching_recommendation` fields.
+- **Finding Consolidation & False-Positive Filtering**: Consolidated repeated per-framework/per-asset findings via `FindingCorrelator.consolidate_findings` and `PDFReportGenerator`, added Lottie/media/charset/Swift-metadata filtering + `App.framework/App` scanning in `SecretsScanner`, Dart AOT & pure-C exemptions in `MachOInspector`, and removed `GoogleUtilities` version-floor false match in `tir_ios/rules/advisories.json`.
+- **Flutter, React Native & Privacy Coverage**: Added runtime stack detection and `missing_privacy_manifests` inventory in `ApplicationIdentifier`, Dart/RN patterns in `SourceCodeScanner`, `NSAllowsLocalNetworking` / `NSPinnedDomains` / `default-data-protection` checks in `PlistAuditor`, and `audit_missing_privacy_manifests` in `PermissionsPrivacyAuditor`.
+- **Enhanced Frida Runtime Agents**: Added `NSURLSession` async/completion/upload/download hooks and passive Flutter BoringSSL TLS telemetry in `network_observer.js`, plus `DCAppAttestService`, `kSecAttrSynchronizable`, and `kSecAttrAccessControl` checks in `resilience_agent.js`.
+- **New Pentester Scripts (`scripts/`)**: Added `ios_flutter_audit.py`, `ios_rn_bundle_audit.py`, `ios_firebase_config_audit.py`, `ios_sandbox_offline_audit.py`, and `--include-missing` support in `ios_privacy_manifest_audit.py`.
+- **DevSecOps & Reporting (`tir_ios/reporting/`, `tir_ios/cli.py`)**: Added OASIS SARIF v2.1.0 export (`--sarif`), CI severity gate (`--fail-on`), `tirios suppressions export`, 8-domain OWASP MASVS v2.0 coverage matrix, and inline PNG/JPEG screenshot previews in HTML/PDF reports and Evidence Appendix.
+
 ## [1.0.0] - 2026-12-07
 ### Added
 - **M01 Acquisition (`tir_ios/acquisition/app_identifier.py`)**: IPA, extracted `.app`, source code, OpenAPI spec, installed USB app, and manual acquisition with SHA-256, X.509 signing certificate, provisioning profile, framework, and `.appex` inventory.

@@ -68,3 +68,47 @@ def test_shannon_entropy_calculation():
     assert SecretsScanner.shannon_entropy("") == 0.0
     assert SecretsScanner.shannon_entropy("aaaaaaaaaaaaaaaa") == 0.0
     assert SecretsScanner.shannon_entropy("aB9$kL2@pQ7!zX4&") == 4.0
+
+
+def test_secrets_scanner_suppresses_lottie_charset_and_swift_metadata_noise(
+    build_sample_ipa, mock_macho_factory
+):
+    lottie_json = json.dumps(
+        {
+            "v": "5.7.4",
+            "fr": 30,
+            "layers": [{"nm": "splash", "p": "kQ9mX2vP8rL4nT7wZ5jB1yH6cF3dG0sA"}],
+        }
+    ).encode("utf-8")
+    ipa_path = build_sample_ipa(
+        extra_files={
+            "Frameworks/App.framework/flutter_assets/assets/lotties/splash.json": lottie_json,
+            "Frameworks/App.framework/App": b"stub",
+        }
+    )
+    runner_bin = mock_macho_factory(
+        cstrings=[
+            "_TtC11Runner14ViewControllerABCD1234567890",
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+            "AIzaSyDummyFirebaseKey12345678901234567",
+        ]
+    )
+    dart_bin = mock_macho_factory(
+        cstrings=["https://uat.internal.example.com/api/v1"]
+    )
+
+    def _parse(path_str: str):
+        return [dart_bin] if path_str.endswith("App.framework/App") else [runner_bin]
+
+    with patch("tir_ios.modules.sast.secrets_scan.lief.MachO.parse", side_effect=_parse):
+        with IPAWorkspace(ipa_path) as ws:
+            assert ws.app_dir and ws.main_binary_path
+            findings = SecretsScanner(ws.app_dir, ws.main_binary_path, entropy_threshold=4.5).run_all()
+
+    fids = [f.finding_id for f in findings]
+    all_ev = "\n".join(f.evidence for f in findings)
+    assert "TIR-IOS-SAST-021" not in fids
+    assert any("Google / Firebase API Key" in f.title for f in findings)
+    assert any("App.framework/App" in f.location for f in findings)
+    assert "_TtC11Runner" not in all_ev
+    assert "kQ9mX2" not in all_ev

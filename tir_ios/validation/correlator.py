@@ -1,10 +1,13 @@
 """Finding normalization, deduplication, suppression with expiry, and cross-module correlation engine (M18)."""
 
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from tir_ios.core.cvss4 import calculate_cvss4
 from tir_ios.core.models import Finding, normalize_lifecycle_status
+from tir_ios.core.rule_registry import DEFAULT_SEVERITY_CVSS4_VECTORS, RuleRegistry
 
 
 CORRELATION_PAIRS: List[Tuple[Set[str], Set[str], str]] = [
@@ -43,12 +46,14 @@ class FindingCorrelator:
         findings: List[Finding],
         suppressions: Optional[List[Dict[str, Any]]] = None,
         exclude_suppressed: bool = False,
+        consolidate: bool = True,
+        upgrade_cvss4: bool = False,
     ) -> List[Finding]:
         deduped: Dict[Tuple[str, str, str], Finding] = {}
         for f in findings:
             key = (f.finding_id, f.location, f.evidence)
             if key not in deduped:
-                self._enrich_defaults(f)
+                self._enrich_defaults(f, upgrade_cvss4=upgrade_cvss4)
                 deduped[key] = f
             else:
                 existing = deduped[key]
@@ -76,7 +81,7 @@ class FindingCorrelator:
                         f.confidence = "High"
                         f.confidence_score = max(f.confidence_score, 0.95)
                         if note not in f.poc:
-                            f.poc = f"{f.poc} | {note}".strip(" |")
+                            f.poc = f"{f.poc}\nCorroboration: {note}".strip()
 
         if suppressions:
             now = datetime.now(timezone.utc)
@@ -93,9 +98,111 @@ class FindingCorrelator:
                         filtered.append(f)
                 else:
                     filtered.append(f)
-            return filtered
+            result = filtered
 
+        if consolidate:
+            result = self.consolidate_findings(result, upgrade_cvss4=upgrade_cvss4)
         return result
+
+    @classmethod
+    def consolidate_findings(
+        cls,
+        findings: List[Finding],
+        upgrade_cvss4: bool = False,
+    ) -> List[Finding]:
+        """Consolidates repeated findings sharing the same rule, title, severity, symbol, and lifecycle status."""
+        grouped: Dict[Tuple[str, str, str, str, str], List[Finding]] = {}
+        for f in findings:
+            cls._enrich_defaults(f, upgrade_cvss4=upgrade_cvss4)
+            key = (
+                f.finding_id,
+                f.title,
+                f.severity.value,
+                f.affected_symbol or "",
+                f.lifecycle_status or f.validation_status or "Detected",
+            )
+            grouped.setdefault(key, []).append(f)
+
+        consolidated: List[Finding] = []
+        for items in grouped.values():
+            if len(items) == 1:
+                single = items[0]
+                if not single.affected_locations and single.location:
+                    single.affected_locations = [single.location]
+                single.occurrence_count = max(1, int(single.occurrence_count or 1), len(single.affected_locations))
+                consolidated.append(single)
+                continue
+
+            # Prefer the primary app binary / Info.plist entry first
+            def _loc_rank(item: Finding) -> Tuple[int, str]:
+                loc = item.location or ""
+                if "/Frameworks/" not in loc and loc.endswith((".plist", "/Runner", ".app/" + PurePosixPath(loc).name)):
+                    return (0, loc)
+                if "/Frameworks/App.framework" in loc:
+                    return (1, loc)
+                return (2, loc)
+
+            ordered = sorted(items, key=_loc_rank)
+            rep = Finding.from_dict(ordered[0].to_dict())
+
+            locations: List[str] = []
+            seen_locs: Set[str] = set()
+            ev_lines: List[str] = []
+            seen_evs: Set[str] = set()
+            evidence_ids: List[str] = []
+            seen_ev_ids: Set[str] = set()
+            total_occurrences = 0
+
+            for item in ordered:
+                total_occurrences += max(1, int(item.occurrence_count or 1))
+                item_locs = item.affected_locations or ([item.location] if item.location else [])
+                for loc in item_locs:
+                    if loc and loc not in seen_locs:
+                        seen_locs.add(loc)
+                        locations.append(loc)
+                short_loc = PurePosixPath(item.location).name if item.location else "target"
+                ev_text = (item.evidence or "").strip()
+                tagged_ev = f"[{short_loc}] {ev_text}" if ev_text else ""
+                if tagged_ev and tagged_ev not in seen_evs:
+                    seen_evs.add(tagged_ev)
+                    ev_lines.append(tagged_ev)
+                for ev_id in item.evidence_ids:
+                    if ev_id not in seen_ev_ids:
+                        seen_ev_ids.add(ev_id)
+                        evidence_ids.append(ev_id)
+                if item.validation_status == "Confirmed":
+                    rep.validation_status = "Confirmed"
+                    rep.lifecycle_status = "Confirmed"
+                if item.confidence == "High":
+                    rep.confidence = "High"
+                rep.confidence_score = max(rep.confidence_score, item.confidence_score)
+
+            rep.affected_locations = locations
+            rep.occurrence_count = max(total_occurrences, len(locations))
+            if len(locations) > 1:
+                rep.location = f"{locations[0]} (+{len(locations) - 1} more)"
+            elif locations:
+                rep.location = locations[0]
+
+            if len(ev_lines) > 6:
+                rep.evidence = "\n".join(ev_lines[:6]) + f"\n... (+{len(ev_lines) - 6} more unique observation(s))"
+            elif ev_lines:
+                rep.evidence = "\n".join(ev_lines)
+
+            rep.evidence_ids = evidence_ids
+            # Refresh POC with primary location + representative evidence if template-backed
+            registry = RuleRegistry.default()
+            if rep.finding_id in registry.rules:
+                tpl = str(registry.rules[rep.finding_id].get("poc_template", ""))
+                if tpl:
+                    rep.poc = registry._render_poc_template(
+                        tpl,
+                        location=locations[0] if locations else rep.location,
+                        evidence=ordered[0].evidence,
+                    )
+            consolidated.append(rep)
+
+        return consolidated
 
     @staticmethod
     def _is_expired(expires_at: str, now: datetime) -> bool:
@@ -131,7 +238,26 @@ class FindingCorrelator:
         return None
 
     @staticmethod
-    def _enrich_defaults(f: Finding) -> None:
+    def _enrich_defaults(f: Finding, upgrade_cvss4: bool = False) -> None:
+        registry = RuleRegistry.default()
+        rule = registry.rules.get(f.finding_id)
+
+        if upgrade_cvss4 and rule:
+            if not f.cvss_vector or f.cvss_vector.startswith("CVSS:3."):
+                if f.severity.value == rule.get("severity"):
+                    vec = str(rule.get("cvss_vector", "")).strip()
+                else:
+                    vec = DEFAULT_SEVERITY_CVSS4_VECTORS[f.severity]
+                if vec.startswith("CVSS:4.0/"):
+                    res = calculate_cvss4(vec)
+                    f.cvss_vector = vec
+                    f.cvss_version = "4.0"
+                    f.cvss_score = res.score
+
+        if not f.affected_locations and f.location:
+            f.affected_locations = [f.location]
+        f.occurrence_count = max(1, int(f.occurrence_count or 1), len(f.affected_locations))
+
         if not f.evidence_status:
             f.evidence_status = "Sufficient" if f.evidence else "Missing"
         if not f.exploitability:
@@ -149,8 +275,24 @@ class FindingCorrelator:
             f.confidence_score = max(f.confidence_score, 0.60)
         else:
             f.confidence_score = max(f.confidence_score, 0.35)
-        if not f.poc:
-            f.poc = f"Inspect {f.location} — observed evidence: {f.evidence}"
+
+        is_boilerplate_poc = f.poc.startswith("Inspect ") and " — observed evidence: " in f.poc
+        if (not f.poc or is_boilerplate_poc) and rule and rule.get("poc_template"):
+            f.poc = registry._render_poc_template(
+                str(rule["poc_template"]),
+                location=f.affected_locations[0] if f.affected_locations else f.location,
+                evidence=f.evidence,
+            )
+        elif not f.poc:
+            f.poc = f"1. Inspect `{f.location}`.\n2. Verify observed evidence: {f.evidence}"
+
+        if rule and rule.get("patching_recommendation") and (
+            not f.patching_recommendation or f.patching_recommendation == rule.get("remediation")
+        ):
+            f.patching_recommendation = str(rule["patching_recommendation"])
+        elif not f.patching_recommendation:
+            f.patching_recommendation = f.remediation
+
         if not f.impact:
             f.impact = f"Impacts {f.masvs_category} ({f.severity.value} risk)."
         if not f.likelihood:

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Dict, List, Set
 import lief
@@ -34,10 +36,17 @@ WEAK_CRYPTO_INDICATORS = {
 
 
 class MachOInspector:
-    def __init__(self, binary_path: Path, registry: RuleRegistry | None = None, is_dylib: bool = False):
+    def __init__(
+        self,
+        binary_path: Path,
+        registry: RuleRegistry | None = None,
+        is_dylib: bool = False,
+        skip_rules: Set[str] | None = None,
+    ):
         self.binary_path = Path(binary_path)
         self.registry = registry or RuleRegistry.default()
         self.is_dylib = is_dylib
+        self.skip_rules: Set[str] = set(skip_rules or set())
         self.fat_binary = lief.MachO.parse(str(self.binary_path))
         if self.fat_binary is None:
             raise ValueError(f"Failed to parse Mach-O binary: {self.binary_path}")
@@ -106,11 +115,16 @@ class MachOInspector:
 
         for bin_path, is_dylib in extra_binaries:
             try:
-                sub_findings = cls(bin_path, registry=registry, is_dylib=is_dylib).run_all()
                 rel = f"Payload/{app_root.name}/{bin_path.relative_to(app_root).as_posix()}"
+                sub_skip: Set[str] = set()
+                # Flutter Dart AOT App.framework does not use ObjC/Swift ARC or C stack protector canaries
+                if bin_path.name == "App" and bin_path.parent.name == "App.framework":
+                    sub_skip.update({"TIR-IOS-SAST-002", "TIR-IOS-SAST-003"})
+                sub_findings = cls(bin_path, registry=registry, is_dylib=is_dylib, skip_rules=sub_skip).run_all()
                 for f in sub_findings:
                     f.location = rel
                     f.affected_component = rel
+                    f.affected_locations = [rel]
                 findings.extend(sub_findings)
             except Exception:
                 continue
@@ -154,7 +168,7 @@ class MachOInspector:
 
         # 2. Stack Canaries
         has_canary = "___stack_chk_fail" in imports or "___stack_chk_guard" in imports
-        if not has_canary:
+        if not has_canary and "TIR-IOS-SAST-002" not in self.skip_rules:
             results.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-SAST-002",
@@ -165,8 +179,14 @@ class MachOInspector:
             )
 
         # 3. Automatic Reference Counting (ARC)
+        # Pure-C dylibs that do not link Objective-C or Swift runtimes should not be flagged for missing ObjC/Swift ARC.
+        linked_libs = {str(getattr(lib, "name", "") or "") for lib in getattr(binary, "libraries", [])}
+        uses_objc_or_swift = (not self.is_dylib) or (not linked_libs) or any(
+            ("libobjc" in lib or "libswift" in lib or "Foundation" in lib or "UIKit" in lib)
+            for lib in linked_libs
+        )
         has_arc = "_objc_release" in imports or "_swift_release" in imports
-        if not has_arc:
+        if uses_objc_or_swift and not has_arc and "TIR-IOS-SAST-003" not in self.skip_rules:
             results.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-SAST-003",

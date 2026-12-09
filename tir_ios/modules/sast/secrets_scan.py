@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from collections import Counter
 import math
 from pathlib import Path
@@ -25,7 +27,7 @@ SECRET_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None, str]] = {
     "Google / Firebase API Key": (
         re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
         Severity.MEDIUM,
-        "Restrict the API key by iOS Bundle ID in Google Cloud Console and enforce Firebase App Check.",
+        "Restrict the API key by iOS Bundle ID in Google Cloud Console (APIs & Services -> Credentials), limit permitted APIs, and enforce Firebase App Check (DeviceCheck / App Attest).",
     ),
     "Stripe Secret / Restricted Key": (
         re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{24,99}\b"),
@@ -69,6 +71,21 @@ SCANNABLE_EXTENSIONS = {".plist", ".json", ".js", ".xml", ".strings", ".yaml", "
 UUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 HEX_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{32,128}$")
 CANDIDATE_TOKEN_PATTERN = re.compile(r"\b[A-Za-z0-9+/=_\-]{24,128}\b")
+_ENTROPY_SKIP_PATH_FRAGMENTS = (
+    "/lotties/",
+    "/animations/",
+    ".momd/",
+    "googlemaps.bundle/",
+    "wakelock_plus/assets/no_sleep.js",
+    ".lproj/",
+)
+_CHARSET_NOISE_RUNS = (
+    "0123456789",
+    "abcdefghij",
+    "ABCDEFGHIJ",
+    "0oO1",
+)
+_MEDIA_BASE64_PREFIXES = ("iVBOR", "/9j/4AA", "Qk0", "SUkq", "JVBER")
 
 
 class SecretsScanner:
@@ -91,8 +108,15 @@ class SecretsScanner:
         findings: List[Finding] = []
 
         macho_rel = f"Payload/{self.app_dir.name}/{self.main_binary_path.name}"
-        for text_chunk in self._extract_macho_strings():
+        for text_chunk in self._extract_macho_strings(self.main_binary_path):
             findings.extend(self._scan_text(text_chunk, location=macho_rel, allow_entropy=True))
+
+        # Flutter apps store Dart strings/endpoints inside Frameworks/App.framework/App
+        flutter_app_bin = self.app_dir / "Frameworks" / "App.framework" / "App"
+        if flutter_app_bin.is_file() and flutter_app_bin != self.main_binary_path:
+            flutter_rel = f"Payload/{self.app_dir.name}/Frameworks/App.framework/App"
+            for text_chunk in self._extract_macho_strings(flutter_app_bin):
+                findings.extend(self._scan_text(text_chunk, location=flutter_rel, allow_entropy=False))
 
         for file_path in self.app_dir.rglob("*"):
             if not file_path.is_file() or file_path == self.main_binary_path:
@@ -105,19 +129,23 @@ class SecretsScanner:
             rel_path = f"Payload/{self.app_dir.name}/{file_path.relative_to(self.app_dir).as_posix()}"
             content = self._read_asset_as_text(file_path)
             if content:
-                findings.extend(self._scan_text(content, location=rel_path, allow_entropy=True))
+                allow_entropy = self._should_scan_entropy(rel_path, content)
+                findings.extend(self._scan_text(content, location=rel_path, allow_entropy=allow_entropy))
 
         return findings
 
-    def extract_macho_strings(self, max_section_bytes: int = 20 * 1024 * 1024) -> Iterable[str]:
-        fat_binary = lief.MachO.parse(str(self.main_binary_path))
+    def extract_macho_strings(
+        self, binary_path: Path | None = None, max_section_bytes: int = 20 * 1024 * 1024
+    ) -> Iterable[str]:
+        target_bin = binary_path or self.main_binary_path
+        fat_binary = lief.MachO.parse(str(target_bin))
         if not fat_binary:
             return []
 
         extracted: List[str] = []
         for binary in fat_binary:
             for section in binary.sections:
-                if section.name == "__cstring":
+                if section.name in {"__cstring", "__dart_rodata"}:
                     raw = bytes(section.content)[:max_section_bytes]
                     for chunk in raw.split(b"\x00"):
                         if len(chunk) >= 8:
@@ -139,8 +167,8 @@ class SecretsScanner:
                                 continue
         return ["\n".join(extracted)]
 
-    def _extract_macho_strings(self) -> Iterable[str]:
-        return self.extract_macho_strings()
+    def _extract_macho_strings(self, binary_path: Path | None = None) -> Iterable[str]:
+        return self.extract_macho_strings(binary_path=binary_path)
 
     @staticmethod
     def read_asset_as_text(file_path: Path) -> str:
@@ -173,12 +201,14 @@ class SecretsScanner:
 
     def _scan_text(self, text: str, location: str, allow_entropy: bool) -> List[Finding]:
         results: List[Finding] = []
+        matched_masked: Set[str] = set()
 
         # Pass 1: Deterministic Regex Signatures
         for rule_name, (pattern, severity_override, remediation) in SECRET_PATTERNS.items():
             for match in pattern.finditer(text):
                 matched_val = match.group(1) if match.lastindex else match.group(0)
                 masked = self._mask_secret(matched_val)
+                matched_masked.add(masked)
                 fingerprint = (rule_name, location, masked)
                 if fingerprint in self._seen_fingerprints:
                     continue
@@ -190,6 +220,7 @@ class SecretsScanner:
                     evidence=f"Matched {rule_name}: {masked}",
                     title_suffix=f"({rule_name})",
                     severity_override=severity_override,
+                    patching_recommendation=remediation,
                 )
                 finding.remediation = remediation
                 results.append(finding)
@@ -199,9 +230,11 @@ class SecretsScanner:
             for candidate in CANDIDATE_TOKEN_PATTERN.findall(text):
                 if self._is_noise_token(candidate):
                     continue
+                masked = self._mask_secret(candidate)
+                if masked in matched_masked:
+                    continue
                 entropy = self.shannon_entropy(candidate)
                 if entropy >= self.entropy_threshold:
-                    masked = self._mask_secret(candidate)
                     fingerprint = ("HIGH_ENTROPY", location, masked)
                     if fingerprint in self._seen_fingerprints:
                         continue
@@ -218,6 +251,19 @@ class SecretsScanner:
         return results
 
     @staticmethod
+    def _should_scan_entropy(rel_path: str, content: str) -> bool:
+        low_path = rel_path.lower()
+        if any(frag in low_path for frag in _ENTROPY_SKIP_PATH_FRAGMENTS):
+            return False
+        if "data:image/" in content or "data:video/" in content or "data:audio/" in content:
+            return False
+        if low_path.endswith(".json"):
+            head = content[:2048]
+            if all(marker in head for marker in ('"v"', '"fr"', '"layers"')):
+                return False
+        return True
+
+    @staticmethod
     def shannon_entropy(data: str) -> float:
         if not data:
             return 0.0
@@ -229,7 +275,11 @@ class SecretsScanner:
     def _is_noise_token(token: str) -> bool:
         if UUID_PATTERN.match(token) or HEX_HASH_PATTERN.match(token):
             return True
-        if token.startswith(("_OBJC_", "$s", "_$s", "com.apple.", "NS", "UI", "WK", "CF")):
+        if token.startswith(("_OBJC_", "$s", "_$s", "_TtC", "_TtP", "_TtG", "_T0", "com.apple.", "NS", "UI", "WK", "CF")):
+            return True
+        if token.startswith(_MEDIA_BASE64_PREFIXES) or token.endswith("QmCC"):
+            return True
+        if any(run in token for run in _CHARSET_NOISE_RUNS):
             return True
         has_upper = any(c.isupper() for c in token)
         has_lower = any(c.islower() for c in token)

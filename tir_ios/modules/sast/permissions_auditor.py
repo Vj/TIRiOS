@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, asdict
 from pathlib import Path
 import plistlib
@@ -242,6 +244,41 @@ class PermissionsPrivacyAuditor:
                 }
             )
         return results
+
+    @staticmethod
+    def audit_missing_privacy_manifests(app_dir: Path) -> Dict[str, Any]:
+        """Audits main bundle and embedded frameworks for iOS 17+ PrivacyInfo.xcprivacy coverage."""
+        root = Path(app_dir)
+        manifests = PermissionsPrivacyAuditor.parse_privacy_manifests(root)
+        app_has_manifest = (root / "PrivacyInfo.xcprivacy").is_file()
+        missing_frameworks: List[str] = []
+        present_frameworks: List[str] = []
+
+        fw_dir = root / "Frameworks"
+        if fw_dir.is_dir():
+            for fw in sorted(fw_dir.iterdir()):
+                if fw.suffix == ".framework" and fw.is_dir():
+                    if (fw / "PrivacyInfo.xcprivacy").is_file():
+                        present_frameworks.append(fw.name)
+                    else:
+                        missing_frameworks.append(fw.name)
+
+        required_reason_apis = sorted(
+            {
+                str(entry.get("NSPrivacyAccessedAPIType", ""))
+                for m in manifests
+                for entry in (m.get("accessed_api_types") or [])
+                if isinstance(entry, dict) and entry.get("NSPrivacyAccessedAPIType")
+            }
+        )
+        return {
+            "app_has_privacy_manifest": app_has_manifest,
+            "manifests_count": len(manifests),
+            "manifests": manifests,
+            "present_frameworks": present_frameworks,
+            "missing_manifest_frameworks": missing_frameworks,
+            "required_reason_apis_declared": required_reason_apis,
+        }
 
     def audit_privacy_manifests(self) -> List[Finding]:
         """Audits iOS 17+ PrivacyInfo.xcprivacy manifests in app bundle and embedded frameworks."""

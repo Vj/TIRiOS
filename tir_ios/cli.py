@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 from pathlib import Path
 import re
@@ -405,6 +407,15 @@ def app_inspect_cmd(
 @click.option("--html/--no-html", default=True, show_default=True, help="Generate HTML report.")
 @click.option("--pdf", is_flag=True, help="Generate PDF report (requires WeasyPrint native libs).")
 @click.option("--csv", "csv_out", is_flag=True, help="Generate CSV vulnerability register.")
+@click.option("--sarif", "sarif_out", is_flag=True, help="Generate SARIF v2.1.0 JSON report for CI/CD code scanning.")
+@click.option(
+    "--fail-on",
+    "fail_on",
+    type=click.Choice(["none", "Critical", "High", "Medium", "Low", "Info"], case_sensitive=False),
+    default="none",
+    show_default=True,
+    help="Exit non-zero (code 2) if consolidated findings meet or exceed this severity threshold.",
+)
 @click.option("--sbom", "sbom_fmt", type=click.Choice(["none", "cyclonedx", "spdx"]), default="cyclonedx", show_default=True)
 @click.option("--evidence-zip", is_flag=True, help="Package collected evidence into a ZIP archive.")
 @click.option("--evidence-appendix", is_flag=True, help="Generate standalone HTML/PDF Evidence Appendix report.")
@@ -441,6 +452,8 @@ def assess_cmd(
     html: bool,
     pdf: bool,
     csv_out: bool,
+    sarif_out: bool,
+    fail_on: str,
     sbom_fmt: str,
     evidence_zip: bool,
     evidence_appendix: bool,
@@ -534,6 +547,9 @@ def assess_cmd(
         if csv_out:
             csv_path = ReportExporter.export_csv(report, output_dir / f"{engagement_id}_findings.csv")
             click.echo(f"[+] CSV register: {csv_path}")
+        if sarif_out:
+            sarif_path = ReportExporter.export_sarif(report, output_dir / f"{engagement_id}_report.sarif")
+            click.echo(f"[+] SARIF v2.1.0: {sarif_path}")
         if sbom_fmt != "none":
             sbom_path = ReportExporter.export_sbom(report, output_dir / f"{engagement_id}_sbom_{sbom_fmt}.json", fmt=sbom_fmt)
             click.echo(f"[+] SBOM ({sbom_fmt}): {sbom_path}")
@@ -574,6 +590,18 @@ def assess_cmd(
             )
             click.echo(f"[+] Retest comparison saved: {retest_json}")
 
+        if fail_on.lower() != "none":
+            sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+            threshold = sev_rank[fail_on.lower()]
+            breached = [
+                f for f in report.findings
+                if sev_rank.get(f.severity.value.lower(), -1) >= threshold
+                and (f.lifecycle_status or "").lower() not in {"false positive", "suppressed", "accepted risk", "fixed"}
+            ]
+            if breached:
+                click.echo(f"[!] CI gate triggered: {len(breached)} finding(s) >= {fail_on}.", err=True)
+                sys.exit(2)
+
     except (TIRiOSError, IPAExtractionError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         click.echo(f"[!] Assessment failed: {exc}", err=True)
         sys.exit(1)
@@ -586,6 +614,7 @@ def assess_cmd(
 @click.option("--html/--no-html", default=True, show_default=True)
 @click.option("--pdf", is_flag=True)
 @click.option("--csv", "csv_out", is_flag=True)
+@click.option("--sarif", "sarif_out", is_flag=True, help="Generate SARIF v2.1.0 JSON report.")
 @click.option("--sbom", "sbom_fmt", type=click.Choice(["none", "cyclonedx", "spdx"]), default="none", show_default=True)
 @click.option("--evidence-appendix", is_flag=True, help="Generate standalone Evidence Appendix report.")
 @click.option("--exec-report", is_flag=True, help="Generate standalone Executive Summary report.")
@@ -596,11 +625,12 @@ def report_cmd(
     html: bool,
     pdf: bool,
     csv_out: bool,
+    sarif_out: bool,
     sbom_fmt: str,
     evidence_appendix: bool,
     exec_report: bool,
 ) -> None:
-    """Regenerate JSON, HTML, PDF, CSV, SBOM, executive, or appendix reports from a stored engagement in SQLite."""
+    """Regenerate JSON, HTML, PDF, CSV, SARIF, SBOM, executive, or appendix reports from a stored engagement in SQLite."""
     try:
         from tir_ios.database.store import AssessmentDatabase
 
@@ -615,6 +645,8 @@ def report_cmd(
             click.echo(f"[+] PDF report: {ReportExporter.export_pdf(report, output_dir / f'{engagement_id}_report.pdf')}")
         if csv_out:
             click.echo(f"[+] CSV register: {ReportExporter.export_csv(report, output_dir / f'{engagement_id}_findings.csv')}")
+        if sarif_out:
+            click.echo(f"[+] SARIF v2.1.0: {ReportExporter.export_sarif(report, output_dir / f'{engagement_id}_report.sarif')}")
         if sbom_fmt != "none":
             click.echo(f"[+] SBOM ({sbom_fmt}): {ReportExporter.export_sbom(report, output_dir / f'{engagement_id}_sbom_{sbom_fmt}.json', fmt=sbom_fmt)}")
         if evidence_appendix:
@@ -716,6 +748,30 @@ def triage_cmd(engagement_id: str, db_path: Path, fingerprint: str, status: str,
         click.echo(f"[+] Updated finding {fingerprint} in {engagement_id} -> {status} (by {actor})")
     except (TIRiOSError, ValueError) as exc:
         click.echo(f"[!] Triage update failed: {exc}", err=True)
+        sys.exit(1)
+
+
+@cli.group("suppressions")
+def suppressions_group() -> None:
+    """Manage reusable false-positive and accepted-risk suppression allowlists."""
+
+
+@suppressions_group.command("export")
+@click.option("--engagement-id", required=True, help="Engagement ID in SQLite database.")
+@click.option("--db", "db_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=Path("reports/tirios.db"), show_default=True)
+@click.option("-o", "--output", "output_path", type=click.Path(path_type=Path), required=True, help="Output suppressions JSON path.")
+@click.option("--expires-days", default=90, show_default=True, type=int, help="Default expiry window in days for exported rules.")
+def suppressions_export_cmd(engagement_id: str, db_path: Path, output_path: Path, expires_days: int) -> None:
+    """Export triaged False Positive, Accepted Risk, and Suppressed findings to suppressions.json."""
+    try:
+        from tir_ios.database.store import AssessmentDatabase
+
+        engagement_id = _validate_engagement_id(engagement_id)
+        report = AssessmentDatabase(db_path).load_engagement_report(engagement_id)
+        out = ReportExporter.export_suppressions(report, output_path, expires_days=expires_days)
+        click.echo(f"[+] Suppressions allowlist exported: {out}")
+    except (TIRiOSError, ValueError) as exc:
+        click.echo(f"[!] Suppressions export failed: {exc}", err=True)
         sys.exit(1)
 
 

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field, asdict
 import hashlib
 import json
@@ -31,6 +33,8 @@ class ApplicationInventory:
     app_extensions: List[Dict[str, Any]] = field(default_factory=list)
     associated_domains: List[str] = field(default_factory=list)
     url_schemes: List[str] = field(default_factory=list)
+    detected_frameworks: List[str] = field(default_factory=list)
+    missing_privacy_manifests: List[str] = field(default_factory=list)
     source_files_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -130,6 +134,10 @@ class ApplicationIdentifier:
 
         frameworks = self._discover_frameworks(bundle)
         extensions = self._discover_extensions(bundle)
+        detected_stack = self._detect_runtime_frameworks(bundle, frameworks)
+        missing_manifests = [
+            fw["name"] for fw in frameworks if fw.get("has_privacy_manifest") == "false"
+        ]
         url_schemes: List[str] = []
         for entry in info.get("CFBundleURLTypes", []):
             if isinstance(entry, dict) and isinstance(entry.get("CFBundleURLSchemes"), list):
@@ -160,6 +168,8 @@ class ApplicationIdentifier:
             app_extensions=extensions,
             associated_domains=assoc_domains,
             url_schemes=url_schemes,
+            detected_frameworks=detected_stack,
+            missing_privacy_manifests=missing_manifests,
         )
 
     def from_source_directory(self, source_dir: Path) -> ApplicationInventory:
@@ -169,8 +179,17 @@ class ApplicationIdentifier:
 
         source_files = [
             p for p in root.rglob("*")
-            if p.is_file() and p.suffix.lower() in {".swift", ".m", ".mm", ".h", ".c", ".cpp"}
+            if p.is_file()
+            and p.suffix.lower() in {".swift", ".m", ".mm", ".h", ".c", ".cpp", ".dart", ".js", ".jsx", ".ts", ".tsx"}
+            and not any(part in {"Pods", "node_modules", ".dart_tool", ".build", "Carthage", "DerivedData"} for part in p.parts)
         ]
+        detected_stack: List[str] = []
+        if (root / "pubspec.yaml").is_file() or any(p.suffix.lower() == ".dart" for p in source_files):
+            detected_stack.append("Flutter")
+        if (root / "package.json").is_file() or any(p.suffix.lower() in {".jsx", ".tsx"} for p in source_files):
+            detected_stack.append("React Native / JS")
+        if any(p.suffix.lower() in {".swift", ".m", ".mm"} for p in source_files):
+            detected_stack.append("Native iOS (Swift/Obj-C)")
         info: Dict[str, Any] = {}
         for plist_candidate in root.rglob("Info.plist"):
             try:
@@ -187,6 +206,7 @@ class ApplicationIdentifier:
             build_number=str(info.get("CFBundleVersion", "Source")),
             min_os_version=str(info.get("MinimumOSVersion", "Unknown")),
             sha256=self.sha256_directory(root),
+            detected_frameworks=detected_stack,
             source_files_count=len(source_files),
         )
 
@@ -322,6 +342,24 @@ class ApplicationIdentifier:
             elif item.suffix == ".dylib" and item.is_file():
                 found.append({"name": item.name, "path": f"Frameworks/{item.name}", "version": "Unknown", "has_privacy_manifest": "false"})
         return found
+
+    @staticmethod
+    def _detect_runtime_frameworks(bundle: Path, frameworks: List[Dict[str, str]]) -> List[str]:
+        fw_names = {str(fw.get("name", "")).lower() for fw in frameworks}
+        detected: List[str] = []
+        if "flutter" in fw_names or (bundle / "Frameworks" / "App.framework").is_dir():
+            detected.append("Flutter")
+        if "hermes" in fw_names or (bundle / "main.jsbundle").is_file() or (bundle / "assets" / "index.ios.bundle").is_file():
+            detected.append("React Native")
+        if (bundle / "www").is_dir() or (bundle / "public").is_dir() or "capacitor" in fw_names or "cordova" in fw_names:
+            detected.append("Cordova / Capacitor")
+        if "unityframework" in fw_names:
+            detected.append("Unity")
+        if any(name.startswith("firebase") for name in fw_names) or (bundle / "GoogleService-Info.plist").is_file():
+            detected.append("Firebase")
+        if not detected:
+            detected.append("Native iOS (Swift/Obj-C)")
+        return detected
 
     @staticmethod
     def _discover_extensions(bundle: Path) -> List[Dict[str, Any]]:

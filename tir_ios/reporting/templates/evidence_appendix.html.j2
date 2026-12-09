@@ -30,6 +30,11 @@
         <div><strong>Redacted Copy:</strong> {{ ev.redacted }} | <strong>Verification Status:</strong> {{ ev.verification_status or "Verified" }} | <strong>Stored Path:</strong> <code>{{ ev.redacted_file_path or ev.file_path }}</code></div>
         <div><strong>Original SHA-256:</strong> <code>{{ ev.sha256 }}</code>{% if ev.redacted_sha256 %} | <strong>Redacted SHA-256:</strong> <code>{{ ev.redacted_sha256 }}</code>{% endif %}</div>
         <div><strong>Description:</strong> {{ ev.description }}</div>
+        {% if ev.image_data_uri %}
+        <div style="margin: 8px 0;">
+          <img src="{{ ev.image_data_uri }}" alt="{{ ev.evidence_id }}" style="max-width: 100%; max-height: 400px; border: 1px solid #cbd5e1;" />
+        </div>
+        {% endif %}
         <div class="code">{{ ev.content_preview }}</div>
       </div>
     </div>

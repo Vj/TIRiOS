@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 from pathlib import Path
 import plistlib
 import re
 from typing import Dict, Any, List
 import lief
 
-from tir_ios.core.models import Finding
+from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 
 
@@ -66,6 +68,37 @@ class PlistAuditor:
                     evidence="NSAllowsArbitraryLoadsInWebContent = true.",
                 )
             )
+
+        if ats.get("NSAllowsLocalNetworking") is True:
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-012",
+                    location=f"{self.location} -> NSAppTransportSecurity -> NSAllowsLocalNetworking",
+                    evidence="NSAllowsLocalNetworking = true (permits cleartext HTTP connections to local-network hosts).",
+                    title_suffix="for 'NSAllowsLocalNetworking'",
+                )
+            )
+
+        pinned_domains = ats.get("NSPinnedDomains", {})
+        if isinstance(pinned_domains, dict):
+            for domain, cfg in pinned_domains.items():
+                if not isinstance(cfg, dict):
+                    continue
+                ca_pins = cfg.get("NSPinnedCAIdentities") or []
+                leaf_pins = cfg.get("NSPinnedLeafIdentities") or []
+                total_pins = (len(ca_pins) if isinstance(ca_pins, list) else 0) + (
+                    len(leaf_pins) if isinstance(leaf_pins, list) else 0
+                )
+                if total_pins < 2:
+                    results.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-SAST-012",
+                            location=f"{self.location} -> NSPinnedDomains -> {domain}",
+                            evidence=f"NSPinnedDomains configures {total_pins} SPKI pin(s) for '{domain}' (recommend >= 2 with backup rotation pin).",
+                            title_suffix=f"(Single/Missing Backup Pin for '{domain}')",
+                            severity_override=Severity.LOW,
+                        )
+                    )
 
         exception_domains = ats.get("NSExceptionDomains", {})
         if isinstance(exception_domains, dict):
@@ -169,6 +202,9 @@ class PlistAuditor:
             risky_entitlements.append("associated-domains contains wildcard (*)")
         if entitlements.get("aps-environment") == "development":
             risky_entitlements.append("aps-environment=development")
+        default_dp = entitlements.get("com.apple.developer.default-data-protection")
+        if default_dp == "NSFileProtectionNone":
+            risky_entitlements.append("com.apple.developer.default-data-protection=NSFileProtectionNone")
         if risky_entitlements:
             results.append(
                 self.registry.build_finding(

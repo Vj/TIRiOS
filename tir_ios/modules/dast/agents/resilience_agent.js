@@ -40,16 +40,27 @@ if (ObjC.available) {
                     }
                     const service = dict.objectForKey_('svce');    // kSecAttrService
                     const account = dict.objectForKey_('acct');    // kSecAttrAccount
+                    const syncFlag = dict.objectForKey_('sync');   // kSecAttrSynchronizable
+                    const accControl = dict.objectForKey_('acco'); // kSecAttrAccessControl
 
                     const accVal = accessible ? accessible.toString() : 'unset';
                     const svcVal = service ? service.toString() : 'unknown_service';
                     const acctVal = account ? account.toString() : 'unknown_account';
+                    const isSynced = Boolean(syncFlag && (syncFlag.toString() === '1' || syncFlag.toString().toLowerCase() === 'true'));
+                    const hasAcl = Boolean(accControl && !accControl.isNull());
 
                     if (INSECURE_ACCESSIBILITY.has(accVal) || accVal === 'unset') {
                         emitEvent(
                             'KEYCHAIN_WEAK_ACCESSIBILITY',
                             `Security.framework ${fnName}`,
-                            `Keychain item (service='${svcVal}', account='${acctVal}') stored with kSecAttrAccessible='${accVal}'`
+                            `Keychain item (service='${svcVal}', account='${acctVal}', accessControl=${hasAcl}) stored with kSecAttrAccessible='${accVal}'`
+                        );
+                    }
+                    if (isSynced) {
+                        emitEvent(
+                            'KEYCHAIN_WEAK_ACCESSIBILITY',
+                            `Security.framework ${fnName}`,
+                            `Keychain item (service='${svcVal}', account='${acctVal}') sets kSecAttrSynchronizable=true (syncs via iCloud Keychain)`
                         );
                     }
                 } catch (_) {}
@@ -107,11 +118,31 @@ if (ObjC.available) {
         });
     }
 
-    // 3. Passive Telemetry for Jailbreak & Anti-Debugging Defenses
+    // 3. Passive Telemetry for Jailbreak, Anti-Debugging & Apple App Attest
     const telemetry = {
         sawJailbreakCheck: false,
-        sawAntiDebugCheck: false
+        sawAntiDebugCheck: false,
+        sawAppAttest: false
     };
+
+    try {
+        const DCAppAttestService = ObjC.classes.DCAppAttestService;
+        if (DCAppAttestService) {
+            [
+                '- generateKeyWithCompletionHandler:',
+                '- attestKey:clientDataHash:completionHandler:',
+                '- generateAssertion:clientDataHash:completionHandler:',
+            ].forEach((sel) => {
+                if (DCAppAttestService[sel]) {
+                    Interceptor.attach(DCAppAttestService[sel].implementation, {
+                        onEnter() {
+                            telemetry.sawAppAttest = true;
+                        }
+                    });
+                }
+            });
+        }
+    } catch (_) {}
 
     const JB_PATHS = [
         '/Applications/Cydia.app',

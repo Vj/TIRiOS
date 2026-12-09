@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import frida
@@ -25,6 +27,7 @@ class ResilienceRuntimeAuditor:
         self.registry = registry or RuleRegistry.default()
         self.agent_path = agent_path or (Path(__file__).parent / "agents" / "resilience_agent.js")
         self.keychain_auditor = KeychainAndSnapshotAuditor(registry=self.registry)
+        self.telemetry_summary: Dict[str, Any] = {}
         self._session: Optional[frida.core.Session] = None
         self._owns_session: bool = True
         self._script: Optional[frida.core.Script] = None
@@ -65,6 +68,7 @@ class ResilienceRuntimeAuditor:
                 self._script.unload()
             except Exception:
                 pass
+        self.telemetry_summary = dict(telemetry or {})
         if self._session and self._owns_session:
             try:
                 self._session.detach()

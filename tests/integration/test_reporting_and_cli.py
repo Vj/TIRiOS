@@ -113,6 +113,48 @@ def test_pdf_generator_html_escapes_and_sanitizes_css(tmp_path: Path):
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
 
 
+def test_pdf_generator_consolidates_repetitive_findings_with_cvss4_poc_and_patch(tmp_path: Path):
+    repeated = [
+        Finding(
+            finding_id="TIR-IOS-SAST-031",
+            title="Unstripped Debug Symbols or Excessive Symbol Table Exposure [ARM64]",
+            severity=Severity.LOW,
+            cvss_score=3.1,
+            cvss_vector="CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+            masvs_category="MASVS-RESILIENCE-3",
+            mastg_test_id="MASTG-TEST-0085",
+            phase="SAST",
+            location=loc,
+            evidence=f"debug_stab_symbols=10 in {loc}",
+            remediation="Strip symbols",
+        )
+        for loc in (
+            "Payload/Runner.app/Runner",
+            "Payload/Runner.app/Frameworks/Flutter.framework/Flutter",
+            "Payload/Runner.app/Frameworks/FirebaseCore.framework/FirebaseCore",
+        )
+    ]
+    rep = ScanReport(
+        app_name="DemoFlutter",
+        bundle_id="com.demo.flutter",
+        bundle_version="1.0.0",
+        min_os_version="13.0",
+        architectures=["ARM64"],
+        findings=repeated,
+    )
+    out_html = tmp_path / "consolidated.html"
+    PDFReportGenerator().generate_html(rep, out_html)
+    html = out_html.read_text(encoding="utf-8")
+
+    assert html.count('class="finding-card"') == 1
+    assert "3 occurrences" in html
+    assert "CVSS v4.0:" in html
+    assert "CVSS:4.0/" in html
+    assert "POC / Verification Steps:" in html
+    assert "Patching Recommendation:" in html
+    assert "STRIP_INSTALLED_PRODUCT" in html
+
+
 def test_cli_scan_html_does_not_dump_json_and_merge_works(tmp_path: Path, build_sample_ipa, mock_macho_factory):
     ipa_path = build_sample_ipa(info_plist_dict={"NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True}})
     html_out = tmp_path / "out.html"

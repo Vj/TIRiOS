@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import os
 from pathlib import Path
@@ -8,7 +10,10 @@ import sqlite3
 import tempfile
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from pymobiledevice3.services.house_arrest import HouseArrestService
+try:
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+except ImportError:
+    HouseArrestService = None  # type: ignore[assignment,misc]
 
 from tir_ios.core.device_bridge import IOSDeviceBridge
 from tir_ios.core.models import Finding, Severity

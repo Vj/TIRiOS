@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any, Dict, List, Set, Tuple
 
 from tir_ios.core.models import Finding
@@ -48,6 +50,8 @@ class KeychainAndSnapshotAuditor:
             accessible = str(entry.get("pdmn") or entry.get("kSecAttrAccessible") or "unset")
             service = str(entry.get("svce") or entry.get("kSecAttrService") or "unknown")
             account = str(entry.get("acct") or entry.get("kSecAttrAccount") or "unknown")
+            sync_raw = entry.get("sync") if "sync" in entry else entry.get("kSecAttrSynchronizable")
+            is_synced = str(sync_raw).lower() in {"1", "true"}
 
             if accessible in WEAK_ACCESSIBILITY_FLAGS:
                 self._add_unique(
@@ -56,6 +60,15 @@ class KeychainAndSnapshotAuditor:
                     evidence=(
                         f"Account '{account}' stored with '{accessible}'. "
                         "Prefer kSecAttrAccessibleWhenUnlockedThisDeviceOnly."
+                    ),
+                )
+            if is_synced:
+                self._add_unique(
+                    rule_id="TIR-IOS-DAST-004",
+                    location=f"iOS Keychain (Service: {service})",
+                    evidence=(
+                        f"Account '{account}' has kSecAttrSynchronizable=true (iCloud Keychain sync enabled). "
+                        "Disable iCloud sync for local authentication secrets."
                     ),
                 )
         return self.get_findings()

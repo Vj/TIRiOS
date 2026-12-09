@@ -3,23 +3,36 @@
 if (ObjC.available) {
     // 1. Passive NSURLSession Request & Pinning Delegate Telemetry (M05 / M08)
     try {
+        const recordTaskRequest = (reqPtr) => {
+            try {
+                if (!reqPtr || reqPtr.isNull()) return;
+                const req = new ObjC.Object(reqPtr);
+                const urlObj = req.URL();
+                if (!urlObj) return;
+                const urlStr = urlObj.absoluteString().toString();
+                const method = req.HTTPMethod() ? req.HTTPMethod().toString() : 'GET';
+                send({
+                    category: 'TIR_NETWORK_EVENT',
+                    method: method,
+                    url: urlStr
+                });
+            } catch (_) {}
+        };
+
         const NSURLSession = ObjC.classes.NSURLSession;
-        if (NSURLSession && NSURLSession['- dataTaskWithRequest:']) {
-            Interceptor.attach(NSURLSession['- dataTaskWithRequest:'].implementation, {
-                onEnter(args) {
-                    try {
-                        if (args[2].isNull()) return;
-                        const req = new ObjC.Object(args[2]);
-                        const urlObj = req.URL();
-                        if (!urlObj) return;
-                        const urlStr = urlObj.absoluteString().toString();
-                        const method = req.HTTPMethod() ? req.HTTPMethod().toString() : 'GET';
-                        send({
-                            category: 'TIR_NETWORK_EVENT',
-                            method: method,
-                            url: urlStr
-                        });
-                    } catch (_) {}
+        if (NSURLSession) {
+            [
+                '- dataTaskWithRequest:',
+                '- dataTaskWithRequest:completionHandler:',
+                '- uploadTaskWithRequest:fromData:completionHandler:',
+                '- downloadTaskWithRequest:completionHandler:',
+            ].forEach((sel) => {
+                if (NSURLSession[sel]) {
+                    Interceptor.attach(NSURLSession[sel].implementation, {
+                        onEnter(args) {
+                            recordTaskRequest(args[2]);
+                        }
+                    });
                 }
             });
         }
@@ -91,13 +104,28 @@ if (ObjC.available) {
         }
     } catch (_) {}
 
-    // 4. Passive Security.framework TLS Trust Evaluation Telemetry (read-only)
+    // 4. Passive Security.framework & Flutter BoringSSL TLS Trust Telemetry (read-only)
     try {
         const secTrustEvalErr = Module.findExportByName('Security', 'SecTrustEvaluateWithError');
         if (secTrustEvalErr) {
             Interceptor.attach(secTrustEvalErr, {
                 onEnter() {
-                    send({ category: 'TIR_TRUST_EVENT', api: 'SecTrustEvaluateWithError' });
+                    send({ category: 'TIR_TRUST_EVENT', api: 'SecTrustEvaluateWithError', tls_stack: 'Security.framework' });
+                }
+            });
+        }
+
+        const flutterMod = Process.findModuleByName('Flutter');
+        if (flutterMod) {
+            send({ category: 'TIR_TRUST_EVENT', api: 'Flutter.framework', tls_stack: 'BoringSSL' });
+            ['SSL_CTX_set_custom_verify', 'ssl_crypto_x509_session_verify_cert_chain'].forEach((symName) => {
+                const symPtr = Module.findExportByName('Flutter', symName);
+                if (symPtr) {
+                    Interceptor.attach(symPtr, {
+                        onEnter() {
+                            send({ category: 'TIR_TRUST_EVENT', api: symName, tls_stack: 'BoringSSL' });
+                        }
+                    });
                 }
             });
         }

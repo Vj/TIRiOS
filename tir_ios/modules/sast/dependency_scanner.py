@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -172,6 +174,10 @@ class DependencyAndSBOMScanner:
                             affected_version=version,
                         )
                         finding.remediation = adv.get("remediation", finding.remediation)
+                        finding.patching_recommendation = adv.get(
+                            "patching_recommendation",
+                            adv.get("remediation", finding.patching_recommendation),
+                        )
                         findings.append(finding)
             if not matched_vuln:
                 note = "Patched / outside affected version range" if checked_advisories > 0 else "No known advisory match"

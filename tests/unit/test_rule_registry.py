@@ -1,7 +1,8 @@
 import pytest
 
+from tir_ios.core.cvss4 import calculate_cvss4
 from tir_ios.core.models import Severity
-from tir_ios.core.rule_registry import RuleRegistry
+from tir_ios.core.rule_registry import DEFAULT_SEVERITY_CVSS, RuleRegistry
 
 
 def test_rule_registry_loads_and_builds_findings():
@@ -17,7 +18,11 @@ def test_rule_registry_loads_and_builds_findings():
     )
     assert finding.title.endswith("[ARM64]")
     assert finding.severity == Severity.HIGH
-    assert finding.cvss_score == 7.1
+    assert finding.cvss_version == "4.0"
+    assert finding.cvss_vector.startswith("CVSS:4.0/")
+    assert finding.cvss_score == calculate_cvss4(finding.cvss_vector).score
+    assert "otool -hv" in finding.poc
+    assert "LD_NO_PIE" in finding.patching_recommendation
 
 
 def test_rule_registry_severity_override_syncs_cvss():
@@ -29,7 +34,8 @@ def test_rule_registry_severity_override_syncs_cvss():
         severity_override=Severity.LOW,
     )
     assert low_finding.severity == Severity.LOW
-    assert low_finding.cvss_score == 3.1
+    assert low_finding.cvss_score == DEFAULT_SEVERITY_CVSS[Severity.LOW]
+    assert low_finding.cvss_vector.startswith("CVSS:4.0/")
 
     custom_cvss = registry.build_finding(
         rule_id="TIR-IOS-DAST-001",

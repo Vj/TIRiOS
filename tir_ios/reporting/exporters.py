@@ -1,13 +1,18 @@
 """Multi-format report exporters: JSON, CSV, SBOM, Retest Report, HTML, PDF, Evidence ZIP (Section 8.4)."""
 
+from __future__ import annotations
+
 import csv
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-from typing import Any, Dict
+import re
+from typing import Any, Dict, List, Optional, Set
 
-from tir_ios.core.models import ScanReport
+from tir_ios.core.models import Finding, ScanReport
 from tir_ios.modules.sast.dependency_scanner import DependencyAndSBOMScanner
-from tir_ios.reporting.pdf_generator import PDFReportGenerator
+from tir_ios.reporting.pdf_generator import PDFReportGenerator, attach_screenshot_data_uris
+from tir_ios.validation.correlator import FindingCorrelator
 
 
 class ReportExporter:
@@ -29,8 +34,10 @@ class ReportExporter:
             "fingerprint",
             "title",
             "severity",
+            "cvss_version",
             "cvss_score",
             "cvss_vector",
+            "occurrence_count",
             "phase",
             "masvs_category",
             "mastg_test_id",
@@ -38,6 +45,7 @@ class ReportExporter:
             "affected_component",
             "affected_symbol",
             "location",
+            "affected_locations",
             "affected_version",
             "validation_status",
             "lifecycle_status",
@@ -51,12 +59,14 @@ class ReportExporter:
             "impact",
             "likelihood",
             "remediation",
+            "patching_recommendation",
         ]
         with open(out, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             for finding in report.findings:
                 d = finding.to_dict()
+                d["affected_locations"] = "; ".join(d.get("affected_locations") or [])
                 writer.writerow({k: d.get(k, "") for k in fieldnames})
         return out
 
@@ -86,6 +96,140 @@ class ReportExporter:
                 fmt=fmt,
             )
         out.write_text(json.dumps(sbom_payload, indent=2), encoding="utf-8")
+        return out
+
+    @staticmethod
+    def build_sarif(report: ScanReport) -> Dict[str, Any]:
+        """Builds an OASIS SARIF v2.1.0 representation of consolidated assessment findings."""
+        consolidated = FindingCorrelator.consolidate_findings(
+            [Finding.from_dict(f.to_dict()) for f in report.findings],
+            upgrade_cvss4=True,
+        )
+        level_map = {
+            "Critical": "error",
+            "High": "error",
+            "Medium": "warning",
+            "Low": "note",
+            "Info": "note",
+        }
+        rules_by_id: Dict[str, Dict[str, Any]] = {}
+        results: List[Dict[str, Any]] = []
+
+        for f in consolidated:
+            if f.finding_id not in rules_by_id:
+                rules_by_id[f.finding_id] = {
+                    "id": f.finding_id,
+                    "name": f.title,
+                    "shortDescription": {"text": f.title},
+                    "fullDescription": {"text": f.description or f.title},
+                    "help": {
+                        "text": f.patching_recommendation or f.remediation,
+                        "markdown": f"**Patching Recommendation:**\n\n{f.patching_recommendation or f.remediation}",
+                    },
+                    "defaultConfiguration": {"level": level_map.get(f.severity.value, "warning")},
+                    "properties": {
+                        "security-severity": f"{float(f.cvss_score):.1f}",
+                        "cvss_version": f.cvss_version or "4.0",
+                        "cvss_vector": f.cvss_vector,
+                        "masvs_category": f.masvs_category,
+                        "mastg_test_id": f.mastg_test_id,
+                        "cwe": f.cwe,
+                        "tags": ["security", "ios", f.masvs_category] if f.masvs_category else ["security", "ios"],
+                    },
+                }
+
+            locs = f.affected_locations or ([f.location] if f.location else ["Payload"])
+            results.append(
+                {
+                    "ruleId": f.finding_id,
+                    "level": level_map.get(f.severity.value, "warning"),
+                    "message": {
+                        "text": (
+                            f"{f.title} ({f.occurrence_count} occurrence(s)). "
+                            f"Evidence: {f.evidence}\n"
+                            f"Verification POC: {f.poc}"
+                        )
+                    },
+                    "locations": [
+                        {"physicalLocation": {"artifactLocation": {"uri": str(loc)}}}
+                        for loc in locs[:50]
+                    ],
+                    "partialFingerprints": {"tirios/v1": f.fingerprint},
+                    "properties": {
+                        "severity": f.severity.value,
+                        "cvss4_score": float(f.cvss_score),
+                        "cvss4_vector": f.cvss_vector,
+                        "validation_status": f.validation_status,
+                        "lifecycle_status": f.lifecycle_status,
+                        "occurrence_count": f.occurrence_count,
+                    },
+                }
+            )
+
+        return {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "name": "TIRiOS",
+                            "version": "1.0.0",
+                            "informationUri": "https://owasp.org/www-project-mobile-app-security/",
+                            "rules": list(rules_by_id.values()),
+                        }
+                    },
+                    "invocations": [{"executionSuccessful": True}],
+                    "results": results,
+                }
+            ],
+        }
+
+    @staticmethod
+    def export_sarif(report: ScanReport, output_path: Path) -> Path:
+        out = Path(output_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(ReportExporter.build_sarif(report), indent=2), encoding="utf-8")
+        return out
+
+    @staticmethod
+    def export_suppressions(
+        report: ScanReport,
+        output_path: Path,
+        statuses: Optional[Set[str]] = None,
+        expires_days: int = 90,
+    ) -> Path:
+        """Exports triaged False Positive / Accepted Risk / Suppressed findings to a reusable suppressions.json."""
+        target_statuses = {s.lower() for s in (statuses or {"false positive", "accepted risk", "suppressed"})}
+        expires_at = (datetime.now(timezone.utc) + timedelta(days=max(1, expires_days))).strftime("%Y-%m-%d")
+        entries: List[Dict[str, str]] = []
+
+        for f in report.findings:
+            lc = (f.lifecycle_status or "").lower()
+            vs = (f.validation_status or "").lower()
+            if lc in target_statuses or vs in target_statuses:
+                status_val = f.lifecycle_status or f.validation_status or "False positive"
+                entries.append(
+                    {
+                        "fingerprint": f.fingerprint,
+                        "finding_id": f.finding_id,
+                        "title": f.title,
+                        "location_regex": re.escape(f.affected_locations[0] if f.affected_locations else f.location),
+                        "status": status_val,
+                        "reason": f.suppression_reason or f"Exported from engagement {report.engagement_id or 'TIRiOS'}",
+                        "expires_at": f.suppression_expires_at or expires_at,
+                    }
+                )
+
+        payload = {
+            "schema_version": "1.0.0",
+            "engagement_id": report.engagement_id,
+            "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "suppressions": entries,
+        }
+        out = Path(output_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return out
 
     @staticmethod
@@ -136,7 +280,8 @@ class ReportExporter:
         tpl_dir = Path(__file__).resolve().parent / "templates"
         env = Environment(loader=FileSystemLoader(str(tpl_dir)), autoescape=True)
         tpl = env.get_template("evidence_appendix.html.j2")
-        return tpl.render(metadata=payload["metadata"], evidence_items=payload.get("evidence_items", []))
+        ev_items = attach_screenshot_data_uris(payload.get("evidence_items", []))
+        return tpl.render(metadata=payload["metadata"], evidence_items=ev_items)
 
     @staticmethod
     def export_evidence_appendix_html(report: ScanReport, output_path: Path) -> Path:
@@ -158,8 +303,12 @@ class ReportExporter:
     def render_executive_html(report: ScanReport) -> str:
         from jinja2 import Environment, FileSystemLoader
 
+        consolidated = FindingCorrelator.consolidate_findings(
+            [Finding.from_dict(f.to_dict()) for f in report.findings],
+            upgrade_cvss4=True,
+        )
         payload = report.to_dict()
-        findings = payload.get("findings", [])
+        findings = [f.to_dict() for f in consolidated]
         severity_counts = {sev: 0 for sev in ("Critical", "High", "Medium", "Low", "Info")}
         for item in findings:
             sev = item.get("severity", "Info")
@@ -167,8 +316,16 @@ class ReportExporter:
                 severity_counts[sev] += 1
 
         priority_findings = [f for f in findings if f.get("severity") in {"Critical", "High"}]
-        summary = payload.get("assessment_summary", {})
-        assistant = summary.get("assistant_analysis", {})
+        summary = dict(payload.get("assessment_summary", {}) or {})
+        assistant = dict(summary.get("assistant_analysis", {}) or {})
+        meta_obj = payload["metadata"]
+        assistant["executive_narrative"] = (
+            f"Assessment of {meta_obj.get('app_name', 'Application')} "
+            f"({meta_obj.get('bundle_id', 'Unknown')} v{meta_obj.get('bundle_version', 'Unknown')}) "
+            f"identified {len(findings)} consolidated finding(s): "
+            f"{severity_counts['Critical']} Critical, {severity_counts['High']} High, "
+            f"{severity_counts['Medium']} Medium, {severity_counts['Low']} Low, and {severity_counts['Info']} Info."
+        )
 
         tpl_dir = Path(__file__).resolve().parent / "templates"
         env = Environment(loader=FileSystemLoader(str(tpl_dir)), autoescape=True)

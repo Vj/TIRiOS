@@ -1,5 +1,7 @@
 """API Security & Network Endpoint Analyzer (M08)."""
 
+from __future__ import annotations
+
 import base64
 from dataclasses import dataclass, field, asdict
 import json

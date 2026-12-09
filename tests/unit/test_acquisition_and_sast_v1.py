@@ -128,3 +128,14 @@ def test_dependency_scanner_advisories_and_sbom(tmp_path: Path):
     spdx = scanner.generate_sbom("DemoApp", "com.example.demo", "1.0.0", fmt="spdx")
     assert spdx["spdxVersion"] == "SPDX-2.3"
     assert len(spdx["packages"]) == 2
+
+
+def test_dependency_scanner_does_not_falsely_flag_google_utilities_with_modern_firebase(tmp_path: Path):
+    app_dir = tmp_path / "Runner.app"
+    for fw_name, ver in [("FirebaseCore", "12.9.0"), ("GoogleUtilities", "8.1.0")]:
+        fw_dir = app_dir / "Frameworks" / f"{fw_name}.framework"
+        fw_dir.mkdir(parents=True)
+        (fw_dir / "Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": ver}))
+
+    findings = DependencyAndSBOMScanner(app_dir=app_dir).run_all()
+    assert findings == []

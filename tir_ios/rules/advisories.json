@@ -61,7 +61,7 @@
     },
     {
       "package": "FirebaseCore",
-      "aliases": ["FirebaseAnalytics", "FirebaseCore.framework", "GoogleUtilities"],
+      "aliases": ["FirebaseAnalytics", "FirebaseCore.framework", "FirebaseInstallations", "FirebaseMessaging"],
       "affected_below": "10.22.0",
       "cve": "TIR-ADV-FIREBASE-001",
       "severity": "Low",

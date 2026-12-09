@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 import frida
@@ -32,6 +34,7 @@ class FridaRuntimeAuditor:
         self.observed_urls: Set[str] = set()
         self.used_secure_enclave: bool = False
         self.saw_tls_trust_eval: bool = False
+        self.tls_stacks_observed: Set[str] = set()
         self.debug_errors: List[str] = []
         self._device: Optional[frida.core.Device] = None
         self._pid: Optional[int] = None
@@ -113,6 +116,9 @@ class FridaRuntimeAuditor:
 
         if category == "TIR_TRUST_EVENT":
             self.saw_tls_trust_eval = True
+            stack = str(payload.get("tls_stack", "Security.framework")).strip()
+            if stack:
+                self.tls_stacks_observed.add(stack)
             return
 
         if category == "TIR_DEBUG":
