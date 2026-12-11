@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
 import sqlite3
@@ -16,6 +15,7 @@ except ImportError:
     HouseArrestService = None  # type: ignore[assignment,misc]
 
 from tir_ios.core.device_bridge import IOSDeviceBridge
+from tir_ios.core.ipa_extractor import safe_plist_loads
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 from tir_ios.modules.dast.keychain_auditor import KeychainAndSnapshotAuditor
@@ -33,6 +33,10 @@ PLAINTEXT_STORAGE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] =
         ),
         Severity.HIGH,
     ),
+    "Numeric OTP / PIN Cached in Plaintext": (
+        re.compile(r'(?i)"(?:otp|pin_code|verification_code)"\s*[:=]\s*"?(\d{4,8})"?'),
+        Severity.HIGH,
+    ),
     "Credit Card Number (PAN)": (
         re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b"),
         Severity.CRITICAL,
@@ -45,7 +49,7 @@ PLAINTEXT_STORAGE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None]] =
 
 # Sandbox subdirectories subject to iCloud / Finder backups unless excluded
 BACKUP_ELIGIBLE_ROOTS = ("Documents", "Library/Application Support", "Library/Preferences")
-INSPECTABLE_EXTENSIONS = {".plist", ".sqlite", ".sqlite3", ".db", ".realm", ".json", ".xml", ".txt", ".dat"}
+INSPECTABLE_EXTENSIONS = {".plist", ".sqlite", ".sqlite3", ".db", ".realm", ".json", ".xml", ".txt", ".dat", ".binarycookies"}
 
 
 class SandboxStorageMonitor:
@@ -180,12 +184,18 @@ class SandboxStorageMonitor:
 
             # 1. Binary or XML Property Lists (NSUserDefaults, caches)
             if suffix == ".plist" or raw.startswith(b"bplist"):
-                parsed = plistlib.loads(raw)
+                parsed = safe_plist_loads(raw, "sandbox_plist")
                 return self._flatten_obj(parsed)
 
-            # 2. SQLite / CoreData Databases
+            # 2. SQLite / CoreData / WebKit IndexedDB Databases
             if suffix in {".sqlite", ".sqlite3", ".db"} or raw.startswith(b"SQLite format 3\x00"):
-                return self._dump_sqlite_text(file_path)
+                if raw.startswith(b"SQLite format 3\x00"):
+                    return self._dump_sqlite_text(file_path)
+                return ""
+
+            # 2b. Apple Binary Cookies (Cookies.binarycookies)
+            if suffix == ".binarycookies" or raw.startswith(b"cook"):
+                return self._parse_binary_cookies(raw)
 
             # 3. Realm / Binary Stores (extract printable UTF-8 strings >= 6 chars)
             if suffix == ".realm":
@@ -196,6 +206,47 @@ class SandboxStorageMonitor:
             return raw.decode("utf-8", errors="ignore")
         except Exception:
             return ""
+
+        return lines and "\n".join(lines) or ""
+
+    @staticmethod
+    def _parse_binary_cookies(raw: bytes) -> str:
+        """Parses Apple BinaryCookies (`cook`) format into searchable key=value lines cleanly without external dependencies."""
+        import struct
+
+        if len(raw) < 12 or not raw.startswith(b"cook"):
+            return ""
+        try:
+            num_pages = struct.unpack(">I", raw[4:8])[0]
+            offset = 8 + (4 * num_pages)
+            lines: List[str] = []
+            for p_idx in range(min(num_pages, 64)):
+                page_size = struct.unpack(">I", raw[8 + 4 * p_idx : 12 + 4 * p_idx])[0]
+                page = raw[offset : offset + page_size]
+                offset += page_size
+                if len(page) < 8:
+                    continue
+                num_cookies = struct.unpack("<I", page[4:8])[0]
+                for c_idx in range(min(num_cookies, 200)):
+                    c_off = struct.unpack("<I", page[8 + 4 * c_idx : 12 + 4 * c_idx])[0]
+                    if c_off + 44 > len(page):
+                        continue
+                    flags = struct.unpack("<I", page[c_off + 8 : c_off + 12])[0]
+                    url_off, name_off, path_off, val_off = struct.unpack("<IIII", page[c_off + 16 : c_off + 32])
+                    def _cstr(start: int) -> str:
+                        if c_off + start >= len(page):
+                            return ""
+                        end = page.find(b"\x00", c_off + start)
+                        return page[c_off + start : (end if end != -1 else len(page))].decode("utf-8", errors="ignore")
+                    is_secure = bool(flags & 0x1)
+                    is_httponly = bool(flags & 0x4)
+                    lines.append(
+                        f"[BinaryCookie] domain={_cstr(url_off)} name={_cstr(name_off)} path={_cstr(path_off)} "
+                        f"secure={is_secure} httpOnly={is_httponly} value={_cstr(val_off)}"
+                    )
+            return "\n".join(lines)
+        except Exception:
+            return "\n".join(c.decode("ascii", errors="ignore") for c in re.findall(rb"[\x20-\x7e]{6,}", raw))
 
     @staticmethod
     def _dump_sqlite_text(db_path: Path) -> str:
@@ -216,7 +267,24 @@ class SandboxStorageMonitor:
                 col_names = [c[1] for c in col_info]
                 rows = cursor.execute(f'SELECT * FROM "{safe_table}" LIMIT 500;').fetchall()
                 for r in rows:
-                    row_pairs = [f"{col}={val}" for col, val in zip(col_names, r) if val is not None]
+                    row_pairs: List[str] = []
+                    for col, val in zip(col_names, r):
+                        if val is None:
+                            continue
+                        if isinstance(val, (bytes, bytearray, memoryview)):
+                            raw_blob = bytes(val)
+                            if raw_blob.startswith(b"bplist"):
+                                try:
+                                    parsed_blob = safe_plist_loads(raw_blob, "sqlite_plist_blob")
+                                    val_text = SandboxStorageMonitor._flatten_obj(parsed_blob)
+                                except Exception:
+                                    val_text = raw_blob.decode("utf-8", errors="ignore")
+                            else:
+                                val_text = raw_blob.decode("utf-8", errors="ignore")
+                            if val_text.strip():
+                                row_pairs.append(f"{col}={val_text}")
+                        else:
+                            row_pairs.append(f"{col}={val}")
                     if row_pairs:
                         lines.append(f"[{table}] " + ", ".join(row_pairs))
         return "\n".join(lines)
@@ -312,16 +380,26 @@ class SandboxStorageMonitor:
     def _classify_storage_location(rel_path: str, file_path: Path) -> str:
         norm = rel_path.replace("\\", "/").lstrip("/")
         lower = norm.lower()
-        if "snapshots" in lower or lower.endswith((".png", ".jpg", ".ktx")) and "snapshot" in lower:
+        if "splashboard/snapshots" in lower or "snapshots" in lower or (lower.endswith((".png", ".jpg", ".ktx")) and "snapshot" in lower):
             return "Screenshots"
+        if "library/keyboard" in lower or lower.startswith("keyboard/"):
+            return "Keyboard Cache"
+        if lower.endswith("cookies.binarycookies") or "/cookies/" in f"/{lower}":
+            return "Cookies"
+        if "library/webkit" in lower or "localstorage" in lower or "indexeddb" in lower or "websitedata" in lower:
+            return "WebKit Storage"
+        if "nsurlcredentialstorage" in lower or "credentialstorage" in lower:
+            return "Credential Storage"
+        if "manifest.db" in lower:
+            return "Backups"
         if norm.startswith("Library/Preferences") and lower.endswith(".plist"):
             return "UserDefaults"
         if lower.endswith((".sqlite", ".sqlite3", ".db", ".momd")) and ("coredata" in lower or "application support" in lower):
             return "Core Data"
-        if lower.endswith((".sqlite", ".sqlite3", ".db", ".realm")):
-            return "SQLite"
         if norm.startswith("Library/Caches"):
             return "Cache"
+        if lower.endswith((".sqlite", ".sqlite3", ".db", ".realm")):
+            return "SQLite"
         if norm.startswith("tmp") or norm.startswith("Library/tmp"):
             return "Temporary Files"
         if lower.endswith(".log") or "/logs/" in f"/{lower}":
@@ -364,6 +442,7 @@ class SandboxStorageMonitor:
                 except OSError:
                     continue
                 is_plaintext_sqlite = raw_head.startswith(b"SQLite format 3\x00")
+                is_sqlcipher = p.suffix.lower() in {".sqlite", ".sqlite3", ".db"} and len(raw_head) >= 16 and not is_plaintext_sqlite
                 backup_excluded = self._is_excluded_from_backup(p, rel) if os.name != "nt" else None
                 discovered_locations.append(
                     {
@@ -371,6 +450,7 @@ class SandboxStorageMonitor:
                         "location": f"{label_prefix}/{rel}",
                         "size_bytes": p.stat().st_size,
                         "unencrypted_sqlite": is_plaintext_sqlite,
+                        "encrypted_sqlite_or_sqlcipher": is_sqlcipher,
                         "backup_eligible": self._is_backup_eligible(rel),
                         "backup_excluded": backup_excluded,
                     }

@@ -1,7 +1,22 @@
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+
+class AnalyzerPlugin(ABC):
+    """Extensibility interface for custom iOS / cross-platform security analyzers."""
+
+    name: str = "custom_plugin"
+    phase: str = "SAST"
+
+    def supports(self, inventory: Any) -> bool:
+        return True
+
+    @abstractmethod
+    def analyze(self, target_dir: Path, inventory: Any, registry: Any) -> List[Any]:
+        """Executes plugin logic and returns Finding instances."""
 
 
 @dataclass
@@ -20,6 +35,12 @@ class AssessmentConfig:
     custom_modules: List[str] = field(default_factory=list)
     target_domains: List[str] = field(default_factory=list)
     advisory_db_path: Optional[Path] = None
+    custom_rules_path: Optional[Path] = None
+    enable_semgrep: bool = False
+    plugins: List[AnalyzerPlugin] = field(default_factory=list)
+    authorized_scope_hosts: List[str] = field(default_factory=list)
+    active_testing_authorized: bool = False
+    enable_ipa_cache: bool = True
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -38,5 +59,10 @@ class AssessmentConfig:
             custom_modules=list(data.get("custom_modules", [])),
             target_domains=list(data.get("target_domains", [])),
             advisory_db_path=Path(data["advisory_db_path"]) if data.get("advisory_db_path") else None,
+            custom_rules_path=Path(data["custom_rules_path"]) if data.get("custom_rules_path") else None,
+            enable_semgrep=bool(data.get("enable_semgrep", False)),
+            authorized_scope_hosts=list(data.get("authorized_scope_hosts", [])),
+            active_testing_authorized=bool(data.get("active_testing_authorized", False)),
+            enable_ipa_cache=bool(data.get("enable_ipa_cache", True)),
             extra=dict(data.get("extra", {})),
         )

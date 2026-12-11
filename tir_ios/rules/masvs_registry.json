@@ -4,7 +4,9 @@
   "standards": {
     "owasp_masvs": "2.0",
     "owasp_mastg": "2.0",
-    "cvss": "4.0"
+    "cvss": "4.0",
+    "owasp_mobile_top10": "2024",
+    "owasp_maswe": "1.0.0"
   },
   "rules": {
     "TIR-IOS-SAST-001": {
@@ -22,7 +24,24 @@
       "description": "The Mach-O binary header lacks the MH_PIE flag, disabling Address Space Layout Randomization (ASLR) and making memory corruption exploits deterministic.",
       "remediation": "Set 'Generate Position-Dependent Executable = NO' (LD_NO_PIE = NO) in Xcode Build Settings.",
       "poc_template": "1. Unzip IPA (`unzip Target.ipa -d /tmp/ipa`).\n2. Run `otool -hv /tmp/ipa/{location}` and verify `PIE` flag is absent in Mach-O header flags.\n3. Observed: {evidence}",
-      "patching_recommendation": "In Xcode Build Settings (Release), set `Generate Position-Dependent Executable` (`LD_NO_PIE`) = `NO` and `Enable Address Space Layout Randomization` = `YES`. Ensure no custom linker flag `-no_pie` is passed in `OTHER_LDFLAGS`."
+      "patching_recommendation": "In Xcode Build Settings (Release), set `Generate Position-Dependent Executable` (`LD_NO_PIE`) = `NO` and `Enable Address Space Layout Randomization` = `YES`. Ensure no custom linker flag `-no_pie` is passed in `OTHER_LDFLAGS`.",
+      "impact": "Disables Address Space Layout Randomization (ASLR), allowing memory corruption payloads to target predictable static addresses.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "PCI-DSS v4.0 Req 6",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0086",
+        "CWE-119",
+        "Apple Mach-O Runtime Security Guide"
+      ],
+      "maswe_id": "MASWE-0045"
     },
     "TIR-IOS-SAST-002": {
       "rule_id": "TIR-IOS-SAST-002",
@@ -39,7 +58,20 @@
       "description": "The binary does not import ___stack_chk_fail or ___stack_chk_guard, indicating stack buffer overflow guards were omitted during compilation.",
       "remediation": "Compile all C/C++/Objective-C targets with -fstack-protector-all enabled.",
       "poc_template": "1. Unzip IPA and inspect imported symbols of `{location}`:\n   `nm -u {location} | grep -E '___stack_chk_fail|___stack_chk_guard'`\n2. Confirm empty output for C/Obj-C targets handling stack buffers (note: Dart AOT `App.framework` and pure Swift targets without C stack buffers omit stack canaries by design).\n3. Observed: {evidence}",
-      "patching_recommendation": "For C/C++/Objective-C app targets and CocoaPods (`ios/Podfile` `post_install`), enforce `OTHER_CFLAGS = $(inherited) -fstack-protector-strong` (or `-fstack-protector-all` for high-risk parsers). Exempt Dart AOT (`App.framework`) and pure-Swift targets without unsafe stack buffers."
+      "patching_recommendation": "For C/C++/Objective-C app targets and CocoaPods (`ios/Podfile` `post_install`), enforce `OTHER_CFLAGS = $(inherited) -fstack-protector-strong` (or `-fstack-protector-all` for high-risk parsers). Exempt Dart AOT (`App.framework`) and pure-Swift targets without unsafe stack buffers.",
+      "impact": "Increases susceptibility to stack-based buffer overflow corruption inside native C/C++/Objective-C code paths.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0087",
+        "CWE-121",
+        "Clang Stack Smashing Protection"
+      ],
+      "maswe_id": "MASWE-0045"
     },
     "TIR-IOS-SAST-003": {
       "rule_id": "TIR-IOS-SAST-003",
@@ -56,7 +88,20 @@
       "description": "Missing _objc_release / _swift_release runtime symbols indicate manual memory management, increasing use-after-free and double-free risks.",
       "remediation": "Enable CLANG_ENABLE_OBJC_ARC = YES in Xcode Build Settings across all application targets.",
       "poc_template": "1. Inspect Objective-C/Swift memory-management symbols in `{location}`:\n   `nm -u {location} | grep -E '_objc_release|_swift_release'`\n2. Verify whether the target contains Objective-C/Swift code (`otool -L {location} | grep -E 'libobjc|libswiftCore'`).\n3. Observed: {evidence}",
-      "patching_recommendation": "Enable Automatic Reference Counting across all Objective-C targets in Xcode Build Settings (`CLANG_ENABLE_OBJC_ARC = YES`). For legacy non-ARC files, migrate manual `retain`/`release`/`autorelease` calls or isolate them behind ARC-enabled wrappers."
+      "patching_recommendation": "Enable Automatic Reference Counting across all Objective-C targets in Xcode Build Settings (`CLANG_ENABLE_OBJC_ARC = YES`). For legacy non-ARC files, migrate manual `retain`/`release`/`autorelease` calls or isolate them behind ARC-enabled wrappers.",
+      "impact": "Manual memory management raises risk of dangling pointers, use-after-free, and double-free memory corruption vulnerabilities.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0088",
+        "CWE-416",
+        "Apple Transitioning to ARC Guide"
+      ],
+      "maswe_id": "MASWE-0045"
     },
     "TIR-IOS-SAST-004": {
       "rule_id": "TIR-IOS-SAST-004",
@@ -73,7 +118,23 @@
       "description": "The LC_ENCRYPTION_INFO load command reports cryptid = 0. Expected for development/enterprise IPAs, but App Store builds must have FairPlay DRM active (cryptid = 1).",
       "remediation": "Verify FairPlay DRM encryption is active on the final App Store Connect build.",
       "poc_template": "1. Inspect Mach-O encryption load command:\n   `otool -l {location} | grep -A4 -E 'LC_ENCRYPTION_INFO(_64)?'`\n2. Check provisioning entitlements via `codesign -d --entitlements - Payload/*.app` (presence of `beta-reports-active` confirms TestFlight/Ad-Hoc distribution).\n3. Observed: {evidence}",
-      "patching_recommendation": "Informational for Ad-Hoc, Enterprise, and TestFlight builds (`cryptid = 0` is expected prior to App Store ingestion). Verify that the final production App Store Connect distribution build has FairPlay DRM active (`cryptid = 1`) before public release."
+      "patching_recommendation": "Informational for Ad-Hoc, Enterprise, and TestFlight builds (`cryptid = 0` is expected prior to App Store ingestion). Verify that the final production App Store Connect distribution build has FairPlay DRM active (`cryptid = 1`) before public release.",
+      "impact": "Unencrypted Mach-O segments allow trivial static disassembly prior to FairPlay DRM re-encryption on App Store release.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "Apple App Store Distribution",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0085",
+        "CWE-311",
+        "Apple FairPlay Binary Encryption"
+      ],
+      "maswe_id": "MASWE-0061"
     },
     "TIR-IOS-SAST-005": {
       "rule_id": "TIR-IOS-SAST-005",
@@ -90,7 +151,20 @@
       "description": "The binary imports legacy unbounded C APIs (strcpy, sprintf, gets, memcpy) or predictable PRNGs (rand, random).",
       "remediation": "Replace unsafe C functions with bounded alternatives (strlcpy, snprintf) and use SecRandomCopyBytes() for cryptographic randomness.",
       "poc_template": "1. Inspect imported C library APIs in `{location}`:\n   `nm -u {location} | grep -E '_(strcpy|strcat|sprintf|vsprintf|gets|memcpy|rand|random)$'`\n2. Disassemble call sites (`otool -tV` or Ghidra/Hopper) to verify whether untrusted input reaches unbounded copy/format operations.\n3. Observed: {evidence}",
-      "patching_recommendation": "Replace unbounded C string/memory functions in first-party C/Obj-C code with length-checked alternatives (`strlcpy`, `strlcat`, `snprintf`, `vsnprintf`, `memcpy_s` or Swift `Data` slices) and replace `rand()`/`random()` with `SecRandomCopyBytes()`. Keep third-party engine frameworks (e.g., `Flutter.framework`) updated via upstream SDK releases."
+      "patching_recommendation": "Replace unbounded C string/memory functions in first-party C/Obj-C code with length-checked alternatives (`strlcpy`, `strlcat`, `snprintf`, `vsnprintf`, `memcpy_s` or Swift `Data` slices) and replace `rand()`/`random()` with `SecRandomCopyBytes()`. Keep third-party engine frameworks (e.g., `Flutter.framework`) updated via upstream SDK releases.",
+      "impact": "Unbounded C memory/string helpers or predictable PRNGs risk buffer overflows or weak non-cryptographic randomness if fed untrusted data.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0089",
+        "CWE-676",
+        "Apple SecRandomCopyBytes API"
+      ],
+      "maswe_id": "MASWE-0046"
     },
     "TIR-IOS-SAST-006": {
       "rule_id": "TIR-IOS-SAST-006",
@@ -107,7 +181,25 @@
       "description": "The binary references broken hashes (MD5, SHA-1), weak ciphers (DES, 3DES, RC4), or deterministic ECB block cipher mode.",
       "remediation": "Migrate CommonCrypto implementations to Apple CryptoKit using SHA-256/SHA-3 and AES-GCM or ChaCha20-Poly1305.",
       "poc_template": "1. Verify weak cryptographic API imports/references in `{location}`:\n   `nm -u {location} | grep -E 'CC_MD5|CC_SHA1|EVP_md5|EVP_sha1|CCCrypt'`\n   `strings -a {location} | grep -E 'kCCAlgorithm(DES|3DES|RC4)|kCCOptionECBMode'`\n2. Trace cross-references in disassembly to determine if used for authentication, integrity, or key derivation vs. non-security cache keys.\n3. Observed: {evidence}",
-      "patching_recommendation": "Replace `CC_MD5`/`CC_SHA1`/DES/3DES/RC4/ECB in first-party Swift/Obj-C or Dart code with Apple `CryptoKit` (`SHA256`, `AES.GCM`, `ChaChaPoly`) or CommonCrypto `CC_SHA256` / `kCCAlgorithmAES` with authenticated GCM/HMAC. For third-party SDKs (e.g., Firebase), upgrade to the latest vendor SDK release."
+      "patching_recommendation": "Replace `CC_MD5`/`CC_SHA1`/DES/3DES/RC4/ECB in first-party Swift/Obj-C or Dart code with Apple `CryptoKit` (`SHA256`, `AES.GCM`, `ChaChaPoly`) or CommonCrypto `CC_SHA256` / `kCCAlgorithmAES` with authenticated GCM/HMAC. For third-party SDKs (e.g., Firebase), upgrade to the latest vendor SDK release.",
+      "impact": "Broken hashes (MD5/SHA-1) and weak/ECB ciphers allow collision attacks, plaintext pattern leakage, or offline brute-forcing.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M10: Insufficient Cryptography",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 3/4",
+        "CERT-In Mobile Guidelines",
+        "DPDP Act",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0061",
+        "CWE-327",
+        "Apple CryptoKit Documentation"
+      ],
+      "maswe_id": "MASWE-0007"
     },
     "TIR-IOS-SAST-010": {
       "rule_id": "TIR-IOS-SAST-010",
@@ -124,7 +216,26 @@
       "description": "NSAllowsArbitraryLoads is set to true in Info.plist, allowing cleartext HTTP traffic and weak TLS configurations across all domains.",
       "remediation": "Remove NSAllowsArbitraryLoads (or set to false) and enforce HTTPS with TLS 1.2+ across all backend endpoints.",
       "poc_template": "1. Dump `Info.plist` ATS configuration:\n   `plutil -convert xml1 -o - Payload/*.app/Info.plist | grep -A10 NSAppTransportSecurity`\n2. Confirm `NSAllowsArbitraryLoads` is `<true/>`.\n3. Observed: {evidence}",
-      "patching_recommendation": "Remove `NSAllowsArbitraryLoads` (or set to `false`) in `Info.plist`. Enforce HTTPS with TLS 1.2+ and Perfect Forward Secrecy across all backend endpoints; if a specific legacy domain temporarily requires an exception, scope it strictly under `NSExceptionDomains` with documented risk acceptance."
+      "patching_recommendation": "Remove `NSAllowsArbitraryLoads` (or set to `false`) in `Info.plist`. Enforce HTTPS with TLS 1.2+ and Perfect Forward Secrecy across all backend endpoints; if a specific legacy domain temporarily requires an exception, scope it strictly under `NSExceptionDomains` with documented risk acceptance.",
+      "impact": "Permits unencrypted HTTP requests and legacy TLS negotiation across all domains, enabling active MitM interception and traffic tampering.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 4",
+        "DPDP Act",
+        "GDPR",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0065",
+        "CWE-319",
+        "Apple App Transport Security (NSAppTransportSecurity)"
+      ],
+      "maswe_id": "MASWE-0026"
     },
     "TIR-IOS-SAST-011": {
       "rule_id": "TIR-IOS-SAST-011",
@@ -141,7 +252,25 @@
       "description": "NSAllowsArbitraryLoadsInWebContent is enabled, permitting embedded WKWebView instances to load unencrypted HTTP content.",
       "remediation": "Set NSAllowsArbitraryLoadsInWebContent to false and serve all WebView assets over HTTPS.",
       "poc_template": "1. Inspect `Info.plist` for WebView ATS bypass:\n   `plutil -p Payload/*.app/Info.plist | grep NSAllowsArbitraryLoadsInWebContent`\n2. Observed: {evidence}",
-      "patching_recommendation": "Set `NSAllowsArbitraryLoadsInWebContent` to `false` (or remove the key) in `Info.plist`. Enforce HTTPS in `WKWebView` navigation delegates (`webView(_:decidePolicyFor:decisionHandler:)`) by rejecting `http://` scheme URLs."
+      "patching_recommendation": "Set `NSAllowsArbitraryLoadsInWebContent` to `false` (or remove the key) in `Info.plist`. Enforce HTTPS in `WKWebView` navigation delegates (`webView(_:decidePolicyFor:decisionHandler:)`) by rejecting `http://` scheme URLs.",
+      "impact": "Allows embedded WKWebView instances to fetch cleartext HTTP pages and scripts, exposing WebView content and JS bridges to MitM injection.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 4",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0065",
+        "CWE-319",
+        "Apple NSAllowsArbitraryLoadsInWebContent"
+      ],
+      "maswe_id": "MASWE-0026"
     },
     "TIR-IOS-SAST-012": {
       "rule_id": "TIR-IOS-SAST-012",
@@ -158,7 +287,24 @@
       "description": "An entry in NSExceptionDomains permits insecure HTTP loads, disables Perfect Forward Secrecy, or allows TLS 1.0/1.1.",
       "remediation": "Upgrade the target server to TLS 1.2+ with PFS cipher suites and remove the NSExceptionDomains entry.",
       "poc_template": "1. Extract `NSExceptionDomains` block from `Info.plist`:\n   `plutil -convert xml1 -o - Payload/*.app/Info.plist | grep -A25 NSExceptionDomains`\n2. Check SSL/TLS cipher and protocol support on listed domains.\n3. Observed: {evidence}",
-      "patching_recommendation": "Upgrade backend endpoints to TLS 1.2/1.3 with ECDHE PFS cipher suites and remove the corresponding domain entry from `NSExceptionDomains` in `Info.plist`."
+      "patching_recommendation": "Upgrade backend endpoints to TLS 1.2/1.3 with ECDHE PFS cipher suites and remove the corresponding domain entry from `NSExceptionDomains` in `Info.plist`.",
+      "impact": "Weakens TLS protocol, forward secrecy, or cleartext protections for excepted backend domains, enabling downgrade and traffic interception.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 4",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0065",
+        "CWE-326",
+        "Apple NSExceptionDomains Reference"
+      ],
+      "maswe_id": "MASWE-0027"
     },
     "TIR-IOS-SAST-013": {
       "rule_id": "TIR-IOS-SAST-013",
@@ -175,7 +321,23 @@
       "description": "Custom CFBundleURLSchemes are not uniquely claimed by an app on iOS and can be intercepted by malicious apps registering the same scheme.",
       "remediation": "Migrate authentication callbacks and sensitive deep links to Universal Links (associated-domains) and strictly sanitize URL parameters.",
       "poc_template": "1. Extract registered and queried URL schemes from `Info.plist`:\n   `plutil -p Payload/*.app/Info.plist | grep -A10 -E 'CFBundleURLTypes|LSApplicationQueriesSchemes'`\n2. Verify whether sensitive parameters (OAuth tokens, reset links, transaction IDs) are parsed in `application(_:open:options:)`.\n3. Observed: {evidence}",
-      "patching_recommendation": "Migrate OAuth/SSO callbacks and sensitive deep links from custom URL schemes to Apple Universal Links (`com.apple.developer.associated-domains` + verified `.well-known/apple-app-site-association`). Strictly validate host, path, and parameters on every incoming URL."
+      "patching_recommendation": "Migrate OAuth/SSO callbacks and sensitive deep links from custom URL schemes to Apple Universal Links (`com.apple.developer.associated-domains` + verified `.well-known/apple-app-site-association`). Strictly validate host, path, and parameters on every incoming URL.",
+      "impact": "Custom URL schemes can be hijacked by co-installed malicious iOS apps to intercept deep-link parameters or OAuth callbacks.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M8: Security Misconfiguration",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0075",
+        "CWE-939",
+        "Apple Universal Links Guide"
+      ],
+      "maswe_id": "MASWE-0029"
     },
     "TIR-IOS-SAST-014": {
       "rule_id": "TIR-IOS-SAST-014",
@@ -192,7 +354,25 @@
       "description": "Info.plist declares privacy usage descriptions granting access to sensitive hardware or user data (Camera, Location, Contacts, Microphone).",
       "remediation": "Verify that every declared usage description corresponds to an active, user-facing feature.",
       "poc_template": "1. List all `NS*UsageDescription` keys in `Info.plist`:\n   `plutil -p Payload/*.app/Info.plist | grep UsageDescription`\n2. Cross-reference each declared capability against active app workflows.\n3. Observed: {evidence}",
-      "patching_recommendation": "Verify every declared usage description corresponds to a documented, user-facing feature and uses clear, accurate purpose strings required by App Store Review."
+      "patching_recommendation": "Verify every declared usage description corresponds to a documented, user-facing feature and uses clear, accurate purpose strings required by App Store Review.",
+      "impact": "Declares access to sensitive hardware or user data; over-broad declarations expand privacy exposure if unused or weakly gated.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M6: Inadequate Privacy Controls",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "Apple App Store Privacy",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0074",
+        "CWE-250",
+        "Apple Protected Resources Documentation"
+      ],
+      "maswe_id": "MASWE-0066"
     },
     "TIR-IOS-SAST-015": {
       "rule_id": "TIR-IOS-SAST-015",
@@ -209,7 +389,24 @@
       "description": "The embedded provisioning profile/code signature enables get-task-allow, allowing debugger attachment and full sandbox extraction on non-jailbroken devices.",
       "remediation": "Sign release builds with an App Store or Enterprise Production Distribution profile where get-task-allow is false.",
       "poc_template": "1. Inspect embedded code-signing entitlements:\n   `codesign -d --entitlements - Payload/*.app`\n2. Confirm `<key>get-task-allow</key><true/>` is present.\n3. Observed: {evidence}",
-      "patching_recommendation": "Re-sign release IPA builds with an App Store Distribution or In-House Enterprise Production provisioning profile so `get-task-allow` is `false` (`CODE_SIGN_STYLE` / ExportOptions `method = app-store` or `enterprise`)."
+      "patching_recommendation": "Re-sign release IPA builds with an App Store Distribution or In-House Enterprise Production provisioning profile so `get-task-allow` is `false` (`CODE_SIGN_STYLE` / ExportOptions `method = app-store` or `enterprise`).",
+      "impact": "Allows debugger attachment and full container extraction (`HouseArrestService` / Xcode) even on non-jailbroken iOS devices.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M8: Security Misconfiguration",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "PCI-DSS v4.0 Req 6",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0084",
+        "CWE-489",
+        "Apple Entitlements get-task-allow"
+      ],
+      "maswe_id": "MASWE-0063"
     },
     "TIR-IOS-SAST-020": {
       "rule_id": "TIR-IOS-SAST-020",
@@ -226,7 +423,26 @@
       "description": "Deterministic signature scanning matched hardcoded API keys, private keys, or static bearer tokens inside the Mach-O binary or bundled assets.",
       "remediation": "Revoke and rotate exposed credentials immediately; issue short-lived tokens dynamically via a backend service and store them in the iOS Keychain.",
       "poc_template": "1. Locate the credential indicator inside `{location}` (e.g., `strings -a {location} | grep -n <prefix>` or inspect bundled plist/json config \u2014 store redacted values only).\n2. Review authorized cloud/API console configuration to verify whether the exposed key is restricted by bundle ID, IP, or scope.\n3. Observed: {evidence}",
-      "patching_recommendation": "Immediately revoke and rotate any secret/private keys. Move privileged API calls to a trusted backend proxy, issue short-lived user-scoped tokens at runtime stored in the iOS Keychain, and restrict client-side platform keys (e.g., Google/Firebase) by iOS Bundle ID (`com.example.app`) + API allowlists + App Check."
+      "patching_recommendation": "Immediately revoke and rotate any secret/private keys. Move privileged API calls to a trusted backend proxy, issue short-lived user-scoped tokens at runtime stored in the iOS Keychain, and restrict client-side platform keys (e.g., Google/Firebase) by iOS Bundle ID (`com.example.app`) + API allowlists + App Check.",
+      "impact": "Hardcoded cloud credentials, private keys, or static tokens enable unauthorized backend/cloud API access, quota abuse, or service compromise.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M1: Improper Credential Usage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 3/6",
+        "DPDP Act",
+        "GDPR",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0052",
+        "CWE-798",
+        "Google Cloud API Key & App Check Best Practices"
+      ],
+      "maswe_id": "MASWE-0004"
     },
     "TIR-IOS-SAST-021": {
       "rule_id": "TIR-IOS-SAST-021",
@@ -243,7 +459,23 @@
       "description": "Shannon entropy analysis identified an anomalous high-entropy token that may represent an embedded signing key or proprietary secret.",
       "remediation": "Audit the flagged string and externalize any cryptographic secrets or API tokens from client-side bundle assets.",
       "poc_template": "1. Inspect `{location}` at the flagged token offset to distinguish genuine secrets (signing keys, HMAC salts, bearer tokens) from compiled constants or base64 assets.\n2. Observed: {evidence}",
-      "patching_recommendation": "Remove any genuine client-side signing secrets or static API tokens from bundle assets and source files; fetch runtime configuration or ephemeral credentials over authenticated TLS sessions and store them in the iOS Keychain."
+      "patching_recommendation": "Remove any genuine client-side signing secrets or static API tokens from bundle assets and source files; fetch runtime configuration or ephemeral credentials over authenticated TLS sessions and store them in the iOS Keychain.",
+      "impact": "Potential embedded signing keys or proprietary tokens can be extracted from client binaries or assets to impersonate clients or forge payloads.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M1: Improper Credential Usage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0052",
+        "CWE-798",
+        "OWASP Secrets Management Cheat Sheet"
+      ],
+      "maswe_id": "MASWE-0004"
     },
     "TIR-IOS-DAST-001": {
       "rule_id": "TIR-IOS-DAST-001",
@@ -260,7 +492,26 @@
       "description": "Live syslog monitoring captured tokens, credentials, or PII written to the iOS Unified Logging system during runtime execution.",
       "remediation": "Remove NSLog/print debug statements in release builds and annotate OSLog dynamic strings with .private privacy qualifiers.",
       "poc_template": "1. Attach device over USB and stream Unified Logs (`idevicesyslog` or `pymobiledevice3 syslog live`) while exercising login, profile, and payment flows.\n2. Capture redacted log lines showing tokens, passwords, or PII in `{location}`.\n3. Observed: {evidence}",
-      "patching_recommendation": "Strip `NSLog`/`print` debug statements in Release builds (`#if DEBUG`), migrate to `os.Logger` (`OSLog`), and ensure all interpolated variables default to `.private` redaction (never `privacy: .public` for PII or tokens)."
+      "patching_recommendation": "Strip `NSLog`/`print` debug statements in Release builds (`#if DEBUG`), migrate to `os.Logger` (`OSLog`), and ensure all interpolated variables default to `.private` redaction (never `privacy: .public` for PII or tokens).",
+      "impact": "Tokens, credentials, or PII written to iOS Unified Logging persist in sysdiagnose archives and readable device logs over USB.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 3",
+        "DPDP Act",
+        "GDPR",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0053",
+        "CWE-532",
+        "Apple OSLog Privacy Qualifiers"
+      ],
+      "maswe_id": "MASWE-0005"
     },
     "TIR-IOS-DAST-002": {
       "rule_id": "TIR-IOS-DAST-002",
@@ -277,7 +528,26 @@
       "description": "Session tokens, passwords, or sensitive PII were written unencrypted to NSUserDefaults (.plist), SQLite, CoreData, or Realm files.",
       "remediation": "Store credentials and tokens exclusively in the iOS Keychain and apply NSFileProtectionComplete to sensitive sandbox files.",
       "poc_template": "1. Pull the application sandbox container (`Library/Preferences`, `Documents`, `Library/Caches`, SQLite DBs) and inspect `{location}` with `plutil -p` or `sqlite3`.\n2. Capture redacted evidence of plaintext credentials, tokens, or sensitive PII.\n3. Observed: {evidence}",
-      "patching_recommendation": "Migrate all session tokens, credentials, and keys out of `UserDefaults`/`SharedPreferences`/SQLite into the iOS Keychain (`SecItemAdd` or `flutter_secure_storage` with `unlocked_this_device`). Encrypt sensitive local databases (e.g., SQLCipher with Keychain-backed key) and apply `FileProtectionType.complete` (`NSFileProtectionComplete`)."
+      "patching_recommendation": "Migrate all session tokens, credentials, and keys out of `UserDefaults`/`SharedPreferences`/SQLite into the iOS Keychain (`SecItemAdd` or `flutter_secure_storage` with `unlocked_this_device`). Encrypt sensitive local databases (e.g., SQLCipher with Keychain-backed key) and apply `FileProtectionType.complete` (`NSFileProtectionComplete`).",
+      "impact": "Plaintext session tokens, credentials, PII, or cached API responses in sandbox files/SQLite/URLCache can be extracted on compromised devices or via backups.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 3",
+        "DPDP Act",
+        "GDPR",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0051",
+        "CWE-312",
+        "Apple Keychain Services & Data Protection"
+      ],
+      "maswe_id": "MASWE-0001"
     },
     "TIR-IOS-DAST-003": {
       "rule_id": "TIR-IOS-DAST-003",
@@ -294,7 +564,25 @@
       "description": "Sensitive local databases or caches lack the NSURLIsExcludedFromBackupKey attribute, exposing data to iCloud and unencrypted iTunes/Finder backups.",
       "remediation": "Set resourceValues.isExcludedFromBackup = true on sensitive files or store transient caches inside Library/Caches.",
       "poc_template": "1. Inspect file attributes (`NSURLIsExcludedFromBackupKey`) in `{location}` or create an encrypted/unencrypted device backup and inspect backed-up app files.\n2. Observed: {evidence}",
-      "patching_recommendation": "Set `URLResourceValues.isExcludedFromBackup = true` on sensitive directories/databases under `Documents/` and `Library/Application Support/`, or store ephemeral caches inside `Library/Caches/`."
+      "patching_recommendation": "Set `URLResourceValues.isExcludedFromBackup = true` on sensitive directories/databases under `Documents/` and `Library/Application Support/`, or store ephemeral caches inside `Library/Caches/`.",
+      "impact": "Sensitive sandbox files without backup exclusion flags are mirrored into iCloud and host iTunes/Finder backups, allowing offline extraction.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "PCI-DSS v4.0 Req 3",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0057",
+        "CWE-530",
+        "Apple NSURLIsExcludedFromBackupKey"
+      ],
+      "maswe_id": "MASWE-0006"
     },
     "TIR-IOS-DAST-004": {
       "rule_id": "TIR-IOS-DAST-004",
@@ -311,7 +599,25 @@
       "description": "Keychain items use permissive accessibility flags (kSecAttrAccessibleAlways or migratable flags without ThisDeviceOnly).",
       "remediation": "Configure Keychain items with kSecAttrAccessibleWhenUnlockedThisDeviceOnly or kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly.",
       "poc_template": "1. Inspect Keychain item attributes at runtime via Frida `SecItemAdd`/`SecItemCopyMatching` hooks or jailbroken Keychain dump (`kSecAttrAccessible` value in `{location}`).\n2. Observed: {evidence}",
-      "patching_recommendation": "Configure sensitive Keychain entries with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (or `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` for background refresh tokens) so items cannot migrate via unencrypted backups or iCloud Keychain."
+      "patching_recommendation": "Configure sensitive Keychain entries with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (or `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` for background refresh tokens) so items cannot migrate via unencrypted backups or iCloud Keychain.",
+      "impact": "Permissive or backup-migratable Keychain attributes (or iCloud Keychain sync) risk offline extraction or unauthorized device migration of secrets.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 3",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0051",
+        "CWE-522",
+        "Apple Keychain Item Accessibility Constants"
+      ],
+      "maswe_id": "MASWE-0016"
     },
     "TIR-IOS-DAST-005": {
       "rule_id": "TIR-IOS-DAST-005",
@@ -328,7 +634,25 @@
       "description": "The application transitions to the background without masking sensitive views, allowing iOS to capture unencrypted screenshots in Library/Caches/Snapshots.",
       "remediation": "Overlay a privacy splash view or blur effect inside applicationWillResignActive / sceneWillResignActive.",
       "poc_template": "1. Background the app while displaying sensitive financial/PII data.\n2. Inspect `Library/Caches/Snapshots/` inside the app sandbox to confirm unmasked UI screenshot capture.\n3. Observed: {evidence}",
-      "patching_recommendation": "Install a privacy overlay (`UIBlurEffect` or branded splash screen) in `sceneWillResignActive(_:)` / `applicationWillResignActive(_:)` and remove it in `sceneDidBecomeActive(_:)`. In Flutter, mask the top-level widget tree on `AppLifecycleState.inactive`/`paused`."
+      "patching_recommendation": "Install a privacy overlay (`UIBlurEffect` or branded splash screen) in `sceneWillResignActive(_:)` / `applicationWillResignActive(_:)` and remove it in `sceneDidBecomeActive(_:)`. In Flutter, mask the top-level widget tree on `AppLifecycleState.inactive`/`paused`.",
+      "impact": "Sensitive screens remain captured in plaintext iOS app-switcher snapshot PNGs on disk, leaking balances, OTPs, or PII.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "PCI-DSS v4.0 Req 3",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0056",
+        "CWE-200",
+        "Apple Preparing Your UI to Run in the Background"
+      ],
+      "maswe_id": "MASWE-0038"
     },
     "TIR-IOS-DAST-010": {
       "rule_id": "TIR-IOS-DAST-010",
@@ -345,7 +669,23 @@
       "description": "WKUserContentController registered a native script message handler callable from JavaScript running inside the WebView.",
       "remediation": "Validate message.frameInfo.securityOrigin in userContentController(_:didReceive:) and restrict navigation to trusted HTTPS origins.",
       "poc_template": "1. Monitor `WKUserContentController.add(_:name:)` calls in `{location}` during WebView navigation.\n2. Verify whether untrusted/third-party origins loaded in the `WKWebView` can invoke the registered `window.webkit.messageHandlers.<name>` bridge.\n3. Observed: {evidence}",
-      "patching_recommendation": "Restrict `WKWebView` navigation to an explicit HTTPS domain allowlist in `webView(_:decidePolicyFor:decisionHandler:)`, validate `message.frameInfo.securityOrigin.host` inside `userContentController(_:didReceive:)`, and unregister handlers when navigating outside trusted origins."
+      "patching_recommendation": "Restrict `WKWebView` navigation to an explicit HTTPS domain allowlist in `webView(_:decidePolicyFor:decisionHandler:)`, validate `message.frameInfo.securityOrigin.host` inside `userContentController(_:didReceive:)`, and unregister handlers when navigating outside trusted origins.",
+      "impact": "Untrusted or compromised pages loaded inside WKWebView may invoke native Swift/Obj-C bridges, escalating XSS into native action abuse.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M4: Insufficient Input/Output Validation",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0077",
+        "CWE-749",
+        "Apple WKUserContentController Security"
+      ],
+      "maswe_id": "MASWE-0033"
     },
     "TIR-IOS-DAST-011": {
       "rule_id": "TIR-IOS-DAST-011",
@@ -362,7 +702,24 @@
       "description": "WKPreferences has allowFileAccessFromFileURLs enabled, allowing local HTML content to read arbitrary sandbox files.",
       "remediation": "Disable allowFileAccessFromFileURLs on WKPreferences and load local assets via WKURLSchemeHandler.",
       "poc_template": "1. Inspect `WKPreferences` property values (`allowFileAccessFromFileURLs`, `allowUniversalAccessFromFileURLs`) at runtime in `{location}`.\n2. Observed: {evidence}",
-      "patching_recommendation": "Disable `allowFileAccessFromFileURLs` and `allowUniversalAccessFromFileURLs` on `WKPreferences` / `WKWebViewConfiguration`. Serve bundled HTML assets using a custom `WKURLSchemeHandler` scoped to non-sensitive asset directories."
+      "patching_recommendation": "Disable `allowFileAccessFromFileURLs` and `allowUniversalAccessFromFileURLs` on `WKPreferences` / `WKWebViewConfiguration`. Serve bundled HTML assets using a custom `WKURLSchemeHandler` scoped to non-sensitive asset directories.",
+      "impact": "Permits local HTML/JS content in WKWebView to traverse and exfiltrate arbitrary sandbox files via file:// URLs.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M8: Security Misconfiguration",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0077",
+        "CWE-200",
+        "Apple WKPreferences allowFileAccessFromFileURLs"
+      ],
+      "maswe_id": "MASWE-0034"
     },
     "TIR-IOS-DAST-012": {
       "rule_id": "TIR-IOS-DAST-012",
@@ -379,7 +736,24 @@
       "description": "LAContext.evaluatePolicy was called without cryptographic Keychain ACL binding, relying solely on a boolean callback that can be hooked at runtime.",
       "remediation": "Protect an authentication secret in the Keychain with SecAccessControlCreateWithFlags(..., .biometryCurrentSet, ...) so biometric unlock releases cryptographic material.",
       "poc_template": "1. Trace `LAContext.evaluatePolicy` calls in `{location}` and verify whether authentication relies purely on the boolean `success` callback without retrieving a Keychain-protected cryptographic secret.\n2. Observed: {evidence}",
-      "patching_recommendation": "Bind biometric authentication to cryptographic material using Keychain `SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil)` so the protected secret/token is only released by the Secure Enclave upon hardware biometric verification."
+      "patching_recommendation": "Bind biometric authentication to cryptographic material using Keychain `SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .biometryCurrentSet, nil)` so the protected secret/token is only released by the Secure Enclave upon hardware biometric verification.",
+      "impact": "Event-bound LAContext biometric checks can be bypassed via Frida hooks on jailbroken devices because no Keychain cryptographic secret gates unlock.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M3: Insecure Authentication/Authorization",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 8",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0064",
+        "CWE-287",
+        "Apple Keychain SecAccessControl Biometry"
+      ],
+      "maswe_id": "MASWE-0021"
     },
     "TIR-IOS-DAST-013": {
       "rule_id": "TIR-IOS-DAST-013",
@@ -396,7 +770,24 @@
       "description": "Data was copied to UIPasteboard.general without expiration or localOnly constraints, making it readable by other apps and Universal Clipboard.",
       "remediation": "Use UIPasteboard.general.setItems(_:options:) with .localOnly and .expirationDate for sensitive fields.",
       "poc_template": "1. Observe `UIPasteboard.general` write events in `{location}` while copying sensitive values (OTPs, account numbers, tokens) and verify absence of `localOnly` or `expirationDate` options.\n2. Observed: {evidence}",
-      "patching_recommendation": "Use `UIPasteboard.general.setItems([[...]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])` for any sensitive copied field, or disable copy/paste on sensitive text fields (`UITextField` subclassing `canPerformAction`)."
+      "patching_recommendation": "Use `UIPasteboard.general.setItems([[...]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])` for any sensitive copied field, or disable copy/paste on sensitive text fields (`UITextField` subclassing `canPerformAction`).",
+      "impact": "Sensitive values copied to global UIPasteboard can be read by background/foreground apps or synced via Universal Clipboard across Apple devices.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0055",
+        "CWE-200",
+        "Apple UIPasteboard Privacy & Expiration"
+      ],
+      "maswe_id": "MASWE-0030"
     },
     "TIR-IOS-DAST-020": {
       "rule_id": "TIR-IOS-DAST-020",
@@ -413,7 +804,24 @@
       "description": "The application accepted a user-installed proxy root CA certificate without enforcing SPKI public-key or certificate pinning.",
       "remediation": "Implement SPKI public-key pinning via URLSessionDelegate (urlSession(_:didReceive:completionHandler:)) or NSPinnedDomains in Info.plist.",
       "poc_template": "1. Configure an intercepting proxy with a custom user-trusted CA certificate on the test device.\n2. Exercise API requests to `{location}` and verify that the TLS handshake succeeds without certificate/SPKI pinning rejection (note: for Flutter apps, also test BoringSSL inside `Flutter.framework`).\n3. Observed: {evidence}",
-      "patching_recommendation": "Implement SPKI SHA-256 public-key pinning (with backup pin and rotation plan) via `NSPinnedDomains` in `Info.plist` / `URLSessionDelegate` for native traffic, and via `SecurityContext` (`setTrustedCertificatesBytes`) or native BoringSSL pin validation for Flutter `HttpClient`/`Dio`."
+      "patching_recommendation": "Implement SPKI SHA-256 public-key pinning (with backup pin and rotation plan) via `NSPinnedDomains` in `Info.plist` / `URLSessionDelegate` for native traffic, and via `SecurityContext` (`setTrustedCertificatesBytes`) or native BoringSSL pin validation for Flutter `HttpClient`/`Dio`.",
+      "impact": "Allows proxy-trusted CA certificates to intercept, inspect, and tamper with encrypted API requests/responses (tokens, credentials, business payloads).",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 4",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0067",
+        "CWE-295",
+        "Apple NSPinnedDomains & Identity Pinning"
+      ],
+      "maswe_id": "MASWE-0028"
     },
     "TIR-IOS-DAST-021": {
       "rule_id": "TIR-IOS-DAST-021",
@@ -430,7 +838,26 @@
       "description": "Intercepted HTTPS requests revealed session tokens, API keys, or PII passed inside URL query strings where they are logged by proxies and web servers.",
       "remediation": "Transmit authentication tokens in HTTP Authorization headers and sensitive parameters inside encrypted POST request bodies.",
       "poc_template": "1. Review captured HTTP request logs for `{location}` and confirm sensitive identifiers, tokens, or PII appear in the URL query string (`?token=...`).\n2. Observed: {evidence}",
-      "patching_recommendation": "Move authentication tokens to `Authorization: Bearer ...` HTTP headers and sensitive parameters to TLS-encrypted JSON POST request bodies so credentials are never written to proxy, CDN, or server access logs."
+      "patching_recommendation": "Move authentication tokens to `Authorization: Bearer ...` HTTP headers and sensitive parameters to TLS-encrypted JSON POST request bodies so credentials are never written to proxy, CDN, or server access logs.",
+      "impact": "Exposes session tokens, credentials, or PII in URL query strings or cleartext HTTP requests logged in proxies, CDNs, and browser/server history.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 4",
+        "DPDP Act",
+        "GDPR",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0066",
+        "CWE-598",
+        "OWASP Transport Layer Security Cheat Sheet"
+      ],
+      "maswe_id": "MASWE-0026"
     },
     "TIR-IOS-DAST-030": {
       "rule_id": "TIR-IOS-DAST-030",
@@ -447,7 +874,23 @@
       "description": "The application executed normally on a jailbroken device without detecting sandbox escapes, unauthorized dyld injections, or suspicious filesystem paths.",
       "remediation": "Implement multi-layered runtime environment integrity checks combined with backend App Attest (DCAppAttestService) validation.",
       "poc_template": "1. Launch the app on a jailbroken test device and verify full functional execution without integrity warning, session termination, or server-side attestation rejection.\n2. Observed: {evidence}",
-      "patching_recommendation": "Implement layered runtime integrity checks (dyld image inspection, sandbox write probes, suspicious URL scheme checks) as defense-in-depth, and enforce **Apple App Attest (`DCAppAttestService`)** assertions server-side on sensitive financial/auth APIs."
+      "patching_recommendation": "Implement layered runtime integrity checks (dyld image inspection, sandbox write probes, suspicious URL scheme checks) as defense-in-depth, and enforce **Apple App Attest (`DCAppAttestService`)** assertions server-side on sensitive financial/auth APIs.",
+      "impact": "Allows attackers to run the app unrestricted on jailbroken devices, exposing sandbox storage, Keychain items, and memory to instrumentation.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0081",
+        "CWE-693",
+        "Apple App Attest (DCAppAttestService)"
+      ],
+      "maswe_id": "MASWE-0051"
     },
     "TIR-IOS-DAST-031": {
       "rule_id": "TIR-IOS-DAST-031",
@@ -464,7 +907,23 @@
       "description": "The process allowed dynamic debugger/instrumentation attachment without detecting P_TRACED flags via sysctl or ptrace protections.",
       "remediation": "Add sysctl P_TRACED checks and Apple App Attest assertions for high-risk transactions.",
       "poc_template": "1. Attach LLDB or Frida to the running app process (`{location}`) and verify uninterrupted attachment/tracing.\n2. Observed: {evidence}",
-      "patching_recommendation": "Implement `PT_DENY_ATTACH` via `syscall(SYS_ptrace, ...)` and periodic `sysctl` `P_TRACED` checks in Release builds, paired with server-side Apple App Attest validation."
+      "patching_recommendation": "Implement `PT_DENY_ATTACH` via `syscall(SYS_ptrace, ...)` and periodic `sysctl` `P_TRACED` checks in Release builds, paired with server-side Apple App Attest validation.",
+      "impact": "Permits runtime LLDB/Frida attachment without resistance, simplifying method hooking, biometric bypass, and cryptographic key dumping.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0083",
+        "CWE-389",
+        "OWASP iOS Anti-Debugging Techniques"
+      ],
+      "maswe_id": "MASWE-0064"
     },
     "TIR-IOS-SAST-030": {
       "rule_id": "TIR-IOS-SAST-030",
@@ -481,7 +940,20 @@
       "description": "Static source-code analysis detected an insecure API usage, deserialization, logging, WebView, or cryptographic pattern.",
       "remediation": "Replace the flagged insecure API or configuration with Apple-recommended secure equivalents.",
       "poc_template": "1. Inspect source file and line reference `{location}`.\n2. Trace data flow from untrusted input or sensitive data source to the flagged API call.\n3. Observed: {evidence}",
-      "patching_recommendation": "Refactor the flagged Swift/Objective-C API usage to Apple-recommended secure patterns (parameterized SQLite bindings, `CryptoKit`, `.private` OSLog annotations, Keychain storage, and strict WebView origin validation)."
+      "patching_recommendation": "Refactor the flagged Swift/Objective-C API usage to Apple-recommended secure patterns (parameterized SQLite bindings, `CryptoKit`, `.private` OSLog annotations, Keychain storage, and strict WebView origin validation).",
+      "impact": "Insecure API usage in source code introduces injection, weak TLS verification, insecure storage, or WebView exploitation risks.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M4: Insufficient Input/Output Validation",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0089",
+        "CWE-676",
+        "Apple Secure Coding Guide"
+      ],
+      "maswe_id": "MASWE-0046"
     },
     "TIR-IOS-SAST-031": {
       "rule_id": "TIR-IOS-SAST-031",
@@ -498,7 +970,22 @@
       "description": "The Mach-O binary retains debug/local symbol information that facilitates reverse engineering.",
       "remediation": "Enable STRIP_INSTALLED_PRODUCT = YES and DEPLOYMENT_POSTPROCESSING = YES for Release builds.",
       "poc_template": "1. Inspect symbol table retention on `{location}`:\n   `otool -l {location} | grep -A5 LC_SYMTAB`\n   `nm -a {location} | head -n 30`\n2. Confirm debug STAB or local symbols remain embedded in the distributed binary.\n3. Observed: {evidence}",
-      "patching_recommendation": "In Xcode Release Build Settings (and `ios/Podfile` `post_install` hook), set `DEPLOYMENT_POSTPROCESSING = YES`, `STRIP_INSTALLED_PRODUCT = YES`, `COPY_PHASE_STRIP = YES`, `STRIP_STYLE = all`, and `DEAD_CODE_STRIPPING = YES`. Upload `.dSYM` files separately for crash symbolication."
+      "patching_recommendation": "In Xcode Release Build Settings (and `ios/Podfile` `post_install` hook), set `DEPLOYMENT_POSTPROCESSING = YES`, `STRIP_INSTALLED_PRODUCT = YES`, `COPY_PHASE_STRIP = YES`, `STRIP_STYLE = all`, and `DEAD_CODE_STRIPPING = YES`. Upload `.dSYM` files separately for crash symbolication.",
+      "impact": "Retained symbol tables accelerate reverse engineering of proprietary app logic, endpoint builders, and security checks.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0085",
+        "CWE-489",
+        "Xcode Build Setting STRIP_INSTALLED_PRODUCT"
+      ],
+      "maswe_id": "MASWE-0061"
     },
     "TIR-IOS-SAST-032": {
       "rule_id": "TIR-IOS-SAST-032",
@@ -515,7 +1002,23 @@
       "description": "Embedded entitlements or provisioning profile grant broad IPC, associated-domains wildcard, or non-production capabilities.",
       "remediation": "Scope entitlements to the minimum required identifiers and remove development-only entitlements from Release builds.",
       "poc_template": "1. Extract embedded provisioning entitlements:\n   `codesign -d --entitlements - Payload/*.app`\n2. Review `{location}` for wildcard Keychain/Associated-Domains or `aps-environment=development`.\n3. Observed: {evidence}",
-      "patching_recommendation": "Scope `keychain-access-groups` and `com.apple.developer.associated-domains` strictly to explicit production identifiers/domains and sign Release builds with `aps-environment = production`."
+      "patching_recommendation": "Scope `keychain-access-groups` and `com.apple.developer.associated-domains` strictly to explicit production identifiers/domains and sign Release builds with `aps-environment = production`.",
+      "impact": "Over-broad entitlements, wildcard associated domains, or non-production entitlements expand IPC, Universal Link, and Keychain sharing exposure.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M8: Security Misconfiguration",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0075",
+        "CWE-250",
+        "Apple Provisioning & Entitlements Guide"
+      ],
+      "maswe_id": "MASWE-0042"
     },
     "TIR-IOS-SAST-033": {
       "rule_id": "TIR-IOS-SAST-033",
@@ -532,7 +1035,23 @@
       "description": "Application bundles PlugIns extensions or shared App Group containers that expand the IPC and local data-sharing surface.",
       "remediation": "Ensure shared App Group containers do not store unencrypted secrets and validate inputs accepted by extensions.",
       "poc_template": "1. Inspect App Groups and bundled `.appex` extensions in `{location}` via `codesign -d --entitlements -` and `PlugIns/*/Info.plist`.\n2. Observed: {evidence}",
-      "patching_recommendation": "Audit shared App Group containers (`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`) to ensure no plaintext credentials are stored there and strictly validate all inputs accepted by `.appex` extensions."
+      "patching_recommendation": "Audit shared App Group containers (`FileManager.containerURL(forSecurityApplicationGroupIdentifier:)`) to ensure no plaintext credentials are stored there and strictly validate all inputs accepted by `.appex` extensions.",
+      "impact": "App Extensions and shared App Groups expand IPC and cross-container data exposure if shared storage contains unencrypted tokens or unvalidated inputs.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M8: Security Misconfiguration",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0076",
+        "CWE-200",
+        "Apple App Extensions Programming Guide"
+      ],
+      "maswe_id": "MASWE-0031"
     },
     "TIR-IOS-SAST-034": {
       "rule_id": "TIR-IOS-SAST-034",
@@ -549,7 +1068,25 @@
       "description": "UIFileSharingEnabled or LSSupportsOpeningDocumentsInPlace exposes the application's Documents directory to external file browsers.",
       "remediation": "Disable UIFileSharingEnabled unless user-facing document sharing is explicitly required, and keep sensitive files outside Documents.",
       "poc_template": "1. Check `Info.plist` for file sharing keys:\n   `plutil -p Payload/*.app/Info.plist | grep -E 'UIFileSharingEnabled|LSSupportsOpeningDocumentsInPlace'`\n2. Connect device via Finder/Files app to confirm visibility of `Documents/`.\n3. Observed: {evidence}",
-      "patching_recommendation": "Set `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` to `false` in `Info.plist` unless document export is an explicit requirement; keep sensitive app databases/configs inside `Library/Application Support/` instead of `Documents/`."
+      "patching_recommendation": "Set `UIFileSharingEnabled` and `LSSupportsOpeningDocumentsInPlace` to `false` in `Info.plist` unless document export is an explicit requirement; keep sensitive app databases/configs inside `Library/Application Support/` instead of `Documents/`.",
+      "impact": "Exposes the app's Documents directory directly in macOS Finder and the iOS Files app, permitting physical/USB access to stored files without jailbreak.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "PCI-DSS v4.0 Req 3",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0051",
+        "CWE-200",
+        "Apple UIFileSharingEnabled Reference"
+      ],
+      "maswe_id": "MASWE-0002"
     },
     "TIR-IOS-SAST-035": {
       "rule_id": "TIR-IOS-SAST-035",
@@ -566,7 +1103,20 @@
       "description": "A Mach-O segment declares both VM_PROT_WRITE and VM_PROT_EXECUTE initial protections, violating W^X memory hardening.",
       "remediation": "Remove custom writable+executable linker segment flags and rely on standard iOS W^X protections.",
       "poc_template": "1. Inspect Mach-O segment protections in `{location}`:\n   `otool -l {location} | grep -B1 -A5 -E 'initprot|maxprot'`\n2. Confirm segment has both write (`0x2`) and execute (`0x4`) bits set.\n3. Observed: {evidence}",
-      "patching_recommendation": "Remove custom `-segprot` linker flags granting `rwx` / write+execute segment permissions in Xcode `OTHER_LDFLAGS` so standard iOS W^X enforcement holds."
+      "patching_recommendation": "Remove custom `-segprot` linker flags granting `rwx` / write+execute segment permissions in Xcode `OTHER_LDFLAGS` so standard iOS W^X enforcement holds.",
+      "impact": "Writable and executable memory segments undermine iOS code-signing and W^X enforcement, increasing memory corruption exploit impact.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M7: Insufficient Binary Protections",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0086",
+        "CWE-119",
+        "Apple Platform Security W^X"
+      ],
+      "maswe_id": "MASWE-0045"
     },
     "TIR-IOS-SAST-036": {
       "rule_id": "TIR-IOS-SAST-036",
@@ -583,7 +1133,20 @@
       "description": "The Mach-O binary embeds non-standard developer/writable rpath or dylib references (e.g., /Users/, /tmp/) or lacks PrivacyInfo.xcprivacy declarations.",
       "remediation": "Strip host build rpath entries (LD_RUNPATH_SEARCH_PATHS) and include valid PrivacyInfo.xcprivacy manifests.",
       "poc_template": "1. Inspect linked libraries and `LC_RPATH` commands in `{location}`:\n   `otool -L {location}` and `otool -l {location} | grep -A3 LC_RPATH`\n2. Observed: {evidence}",
-      "patching_recommendation": "Remove host build-machine paths (`/Users/...`, `/tmp/...`) from `LD_RUNPATH_SEARCH_PATHS` (`@executable_path/Frameworks` only) and bundle valid `PrivacyInfo.xcprivacy` manifests."
+      "patching_recommendation": "Remove host build-machine paths (`/Users/...`, `/tmp/...`) from `LD_RUNPATH_SEARCH_PATHS` (`@executable_path/Frameworks` only) and bundle valid `PrivacyInfo.xcprivacy` manifests.",
+      "impact": "Unsafe developer RPATHs or missing PrivacyInfo.xcprivacy declarations risk dylib hijacking on compromised hosts or App Store review rejection.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M2: Inadequate Supply Chain Security",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "Apple Privacy Manifest Policy"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0090",
+        "CWE-426",
+        "Apple Privacy Manifest Files Documentation"
+      ],
+      "maswe_id": "MASWE-0044"
     },
     "TIR-IOS-DAST-032": {
       "rule_id": "TIR-IOS-DAST-032",
@@ -600,7 +1163,19 @@
       "description": "Crash logs captured during dynamic execution show unhandled exceptions or memory faults that may indicate stability or input-handling weaknesses.",
       "remediation": "Handle edge-case inputs gracefully without unhandled Objective-C/Swift exceptions or memory faults.",
       "poc_template": "1. Retrieve `.ips`/`.crash` logs generated under `{location}` during DAST execution and review exception type, faulting thread stack trace, and trigger input.\n2. Observed: {evidence}",
-      "patching_recommendation": "Add defensive nil/bounds checks and structured error handling around the crashing code path so malformed inputs or unexpected states do not trigger unhandled exceptions or memory faults."
+      "patching_recommendation": "Add defensive nil/bounds checks and structured error handling around the crashing code path so malformed inputs or unexpected states do not trigger unhandled exceptions or memory faults.",
+      "impact": "Unhandled exceptions during runtime interaction reveal stability defects that may trigger DoS or expose stack metadata in crash reports.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M4: Insufficient Input/Output Validation",
+      "compliance_tags": [
+        "OWASP MASVS v2.0"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0089",
+        "CWE-248",
+        "Apple Understanding and Analyzing Application Crash Reports"
+      ],
+      "maswe_id": "MASWE-0050"
     },
     "TIR-IOS-DAST-033": {
       "rule_id": "TIR-IOS-DAST-033",
@@ -617,7 +1192,25 @@
       "description": "Remote push notification payload observed at runtime contained tokens, OTPs, account identifiers, or user PII visible on the lock screen.",
       "remediation": "Send only opaque notification triggers via APNs and fetch/render sensitive content inside a UNNotificationServiceExtension when unlocked.",
       "poc_template": "1. Inspect runtime APNs notification payload delivered to `{location}` while device is locked.\n2. Confirm OTPs, balances, or PII appear directly in the `aps.alert` payload.\n3. Observed: {evidence}",
-      "patching_recommendation": "Send only opaque alert/identifier payloads via APNs (`mutable-content: 1`) and decrypt/fetch sensitive message content inside a `UNNotificationServiceExtension` only when device state allows."
+      "patching_recommendation": "Send only opaque alert/identifier payloads via APNs (`mutable-content: 1`) and decrypt/fetch sensitive message content inside a `UNNotificationServiceExtension` only when device state allows.",
+      "impact": "OTPs, tokens, or PII embedded directly inside APNs push payloads are displayed on locked device screens and stored in Notification Center caches.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M9: Insecure Data Storage",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "PCI-DSS v4.0 Req 3",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0053",
+        "CWE-200",
+        "Apple UNNotificationServiceExtension Guide"
+      ],
+      "maswe_id": "MASWE-0037"
     },
     "TIR-IOS-PRIV-001": {
       "rule_id": "TIR-IOS-PRIV-001",
@@ -634,7 +1227,25 @@
       "description": "Info.plist declares high-impact background location, contacts, tracking, or local network permissions requiring necessity verification.",
       "remediation": "Remove unnecessary privacy usage descriptions, enforce least privilege, and validate purpose strings match actual functionality.",
       "poc_template": "1. Extract high-impact permissions and `PrivacyInfo.xcprivacy` tracking declarations from `{location}`:\n   `plutil -p {location} | grep -E 'NSLocationAlways|NSContacts|NSMicrophone|NSUserTracking'`\n2. Verify during runtime walkthrough whether background tracking or high-impact access is strictly required.\n3. Observed: {evidence}",
-      "patching_recommendation": "Enforce least-privilege permissions: downgrade `NSLocationAlwaysAndWhenInUseUsageDescription` to `NSLocationWhenInUseUsageDescription` unless continuous background tracking is core functionality, remove unused `UIBackgroundModes`, and pair `NSPrivacyTracking=true` with `NSUserTrackingUsageDescription` (ATT)."
+      "patching_recommendation": "Enforce least-privilege permissions: downgrade `NSLocationAlwaysAndWhenInUseUsageDescription` to `NSLocationWhenInUseUsageDescription` unless continuous background tracking is core functionality, remove unused `UIBackgroundModes`, and pair `NSPrivacyTracking=true` with `NSUserTrackingUsageDescription` (ATT).",
+      "impact": "Excessive background location, tracking, or PII permissions violate data minimization and expose user activity beyond operational need.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M6: Inadequate Privacy Controls",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "Apple App Tracking Transparency",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0074",
+        "CWE-250",
+        "Apple User Privacy and Data Use"
+      ],
+      "maswe_id": "MASWE-0066"
     },
     "TIR-IOS-PRIV-002": {
       "rule_id": "TIR-IOS-PRIV-002",
@@ -651,7 +1262,25 @@
       "description": "Embedded framework or binary metadata indicates presence of analytics or advertising SDKs that may collect device telemetry.",
       "remediation": "Verify App Tracking Transparency consent, privacy manifests (PrivacyInfo.xcprivacy), and data minimization disclosures.",
       "poc_template": "1. Enumerate embedded frameworks and `PrivacyInfo.xcprivacy` manifests under `{location}`.\n2. Review outbound telemetry domains and App Store privacy nutrition labels.\n3. Observed: {evidence}",
-      "patching_recommendation": "Audit embedded analytics/tracking SDKs, document all collected data types in `PrivacyInfo.xcprivacy`, disable automatic IDFA/device-fingerprint collection if unused, and obtain ATT consent where required."
+      "patching_recommendation": "Audit embedded analytics/tracking SDKs, document all collected data types in `PrivacyInfo.xcprivacy`, disable automatic IDFA/device-fingerprint collection if unused, and obtain ATT consent where required.",
+      "impact": "Bundled analytics or advertising SDKs may collect device identifiers and behavioral telemetry without explicit App Tracking Transparency consent.",
+      "likelihood": "Low",
+      "owasp_mobile_top10": "M6: Inadequate Privacy Controls",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "DPDP Act",
+        "GDPR",
+        "Apple App Privacy Details",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0074",
+        "CWE-359",
+        "Apple PrivacyInfo.xcprivacy Tracking Domains"
+      ],
+      "maswe_id": "MASWE-0070"
     },
     "TIR-IOS-SC-001": {
       "rule_id": "TIR-IOS-SC-001",
@@ -668,7 +1297,21 @@
       "description": "An embedded framework or lockfile dependency matches a known security advisory in the offline vulnerability database.",
       "remediation": "Upgrade the affected third-party library to the patched minimum version and regenerate the release build.",
       "poc_template": "1. Read embedded framework `Info.plist` (`CFBundleShortVersionString`) or lockfile (`Podfile.lock` / `Package.resolved`) at `{location}`.\n2. Cross-reference extracted version against the vendor advisory / CVE affected range.\n3. Observed: {evidence}",
-      "patching_recommendation": "Update the affected dependency in `Podfile` / `Package.swift` / `pubspec.yaml` to the patched minimum version, run `pod update` / `flutter pub upgrade`, and verify the embedded `.framework/Info.plist` version in the rebuilt IPA."
+      "patching_recommendation": "Update the affected dependency in `Podfile` / `Package.swift` / `pubspec.yaml` to the patched minimum version, run `pod update` / `flutter pub upgrade`, and verify the embedded `.framework/Info.plist` version in the rebuilt IPA.",
+      "impact": "Known vulnerabilities in embedded third-party SDKs/frameworks expose the application to public exploits, TLS flaws, or parser compromises.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M2: Inadequate Supply Chain Security",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "PCI-DSS v4.0 Req 6",
+        "CERT-In Mobile Guidelines"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0090",
+        "CWE-1104",
+        "OWASP Software Component Verification"
+      ],
+      "maswe_id": "MASWE-0044"
     },
     "TIR-IOS-SC-002": {
       "rule_id": "TIR-IOS-SC-002",
@@ -685,7 +1328,20 @@
       "description": "An embedded framework lacks explicit version metadata or PrivacyInfo.xcprivacy, hindering SBOM and vulnerability tracking.",
       "remediation": "Maintain pinned dependency versions in Podfile.lock / Package.resolved and include vendor PrivacyInfo.xcprivacy manifests.",
       "poc_template": "1. Inspect `{location}/Info.plist` and check for `{location}/PrivacyInfo.xcprivacy`.\n2. Observed: {evidence}",
-      "patching_recommendation": "Pin dependency versions explicitly in `Podfile.lock` / `Package.resolved` and ensure every third-party SDK ships `CFBundleShortVersionString` and an iOS 17+ `PrivacyInfo.xcprivacy` manifest."
+      "patching_recommendation": "Pin dependency versions explicitly in `Podfile.lock` / `Package.resolved` and ensure every third-party SDK ships `CFBundleShortVersionString` and an iOS 17+ `PrivacyInfo.xcprivacy` manifest.",
+      "impact": "Missing version or PrivacyInfo.xcprivacy metadata prevents accurate CVE/SBOM inventory and triggers App Store Connect third-party SDK compliance failures.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M2: Inadequate Supply Chain Security",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "Apple Privacy Manifest Policy"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0090",
+        "CWE-1104",
+        "Apple Third-Party SDK Requirements"
+      ],
+      "maswe_id": "MASWE-0044"
     },
     "TIR-IOS-API-001": {
       "rule_id": "TIR-IOS-API-001",
@@ -702,7 +1358,26 @@
       "description": "An API operation handling state changes or sensitive resources lacks an authentication security scheme or returned access without credentials.",
       "remediation": "Enforce server-side bearer/session authentication and authorization checks on every protected API endpoint.",
       "poc_template": "1. Replay an unauthenticated request (no `Authorization` / session cookie) against `{location}` within authorized test scope and record HTTP `200`/`2xx` response metadata.\n2. Observed: {evidence}",
-      "patching_recommendation": "Enforce server-side authentication middleware (e.g., JWT/OAuth bearer token verification) on `{location}` and return `401 Unauthorized` for missing or invalid credentials."
+      "patching_recommendation": "Enforce server-side authentication middleware (e.g., JWT/OAuth bearer token verification) on `{location}` and return `401 Unauthorized` for missing or invalid credentials.",
+      "impact": "Unauthenticated API routes allow unauthorized attackers to invoke sensitive backend functions, enumerate data, or bypass client authentication.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M3: Insecure Authentication/Authorization",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "OWASP API Top 10",
+        "PCI-DSS v4.0 Req 7/8",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0066",
+        "CWE-306",
+        "OWASP API2:2023 Broken Authentication"
+      ],
+      "maswe_id": "MASWE-0024"
     },
     "TIR-IOS-API-002": {
       "rule_id": "TIR-IOS-API-002",
@@ -719,7 +1394,24 @@
       "description": "The API specification or discovered endpoints reference cleartext HTTP servers or publicly exposed Swagger/OpenAPI documentation routes.",
       "remediation": "Enforce HTTPS across all API server URLs and disable Swagger/OpenAPI documentation endpoints in production.",
       "poc_template": "1. Inspect API specification server URLs or verify accessibility of exposed documentation routes at `{location}`.\n2. Observed: {evidence}",
-      "patching_recommendation": "Enforce `https://` across all production API base URLs with HSTS (`Strict-Transport-Security`), and disable public Swagger/OpenAPI/GraphQL introspection endpoints in production."
+      "patching_recommendation": "Enforce `https://` across all production API base URLs with HSTS (`Strict-Transport-Security`), and disable public Swagger/OpenAPI/GraphQL introspection endpoints in production.",
+      "impact": "Cleartext API transport or exposed OpenAPI/Swagger routes facilitate traffic interception and rapid backend attack-surface mapping.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M5: Insecure Communication",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "OWASP API Top 10",
+        "PCI-DSS v4.0 Req 4",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0065",
+        "CWE-319",
+        "OWASP API8:2023 Security Misconfiguration"
+      ],
+      "maswe_id": "MASWE-0026"
     },
     "TIR-IOS-API-003": {
       "rule_id": "TIR-IOS-API-003",
@@ -736,7 +1428,26 @@
       "description": "API endpoints expose sequential/object identifiers or privileged body fields (role, isAdmin, balance) requiring authorization validation.",
       "remediation": "Enforce object-level authorization checks server-side and use explicit DTO allowlists to prevent mass assignment.",
       "poc_template": "1. Using two authorized test accounts (`User A` and `User B`), request `User A`'s object ID at `{location}` with `User B`'s bearer token and verify server authorization behavior.\n2. Observed: {evidence}",
-      "patching_recommendation": "Enforce server-side object-level ownership checks (`record.ownerId == currentUser.id`) on every endpoint, migrate sequential integer IDs to UUIDv4 where appropriate, and bind request payloads to explicit DTO allowlists."
+      "patching_recommendation": "Enforce server-side object-level ownership checks (`record.ownerId == currentUser.id`) on every endpoint, migrate sequential integer IDs to UUIDv4 where appropriate, and bind request payloads to explicit DTO allowlists.",
+      "impact": "Missing server-side ownership, role, or pricing/quantity checks enable IDOR/BOLA cross-user access, mass assignment, or unauthorized workflow/price manipulation.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M3: Insecure Authentication/Authorization",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "OWASP API Top 10",
+        "PCI-DSS v4.0 Req 7",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0066",
+        "CWE-639",
+        "OWASP API1:2023 BOLA / API5:2023 BFLA"
+      ],
+      "maswe_id": "MASWE-0050"
     },
     "TIR-IOS-API-004": {
       "rule_id": "TIR-IOS-API-004",
@@ -753,7 +1464,25 @@
       "description": "Observed API headers, JWT claims, or responses exhibit permissive CORS, missing rate-limit headers, or insecure token configuration.",
       "remediation": "Restrict CORS origins, enforce strong asymmetric JWT signing with short TTLs, and apply API rate limiting.",
       "poc_template": "1. Inspect response headers (`Access-Control-Allow-Origin`, `Strict-Transport-Security`, `Cache-Control`, rate-limit headers) or decoded JWT header/claims observed at `{location}`.\n2. Observed: {evidence}",
-      "patching_recommendation": "Restrict CORS `Access-Control-Allow-Origin` to explicit trusted origins (never `*` with credentials), enforce asymmetric JWT verification (`RS256`/`ES256`, reject `alg: none`) with short expiration (`exp`), and apply per-user/IP rate limiting on auth/OTP endpoints."
+      "patching_recommendation": "Restrict CORS `Access-Control-Allow-Origin` to explicit trusted origins (never `*` with credentials), enforce asymmetric JWT verification (`RS256`/`ES256`, reject `alg: none`) with short expiration (`exp`), and apply per-user/IP rate limiting on auth/OTP endpoints.",
+      "impact": "Weak JWT signing/claims, missing rate limiting, permissive CORS, or absent Cache-Control headers enable token forgery, brute-force, or cached session leaks.",
+      "likelihood": "Medium",
+      "owasp_mobile_top10": "M3: Insecure Authentication/Authorization",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "OWASP API Top 10",
+        "PCI-DSS v4.0 Req 8",
+        "CERT-In Mobile Guidelines",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0066",
+        "CWE-942",
+        "RFC 8725 JWT Best Current Practices"
+      ],
+      "maswe_id": "MASWE-0027"
     },
     "TIR-IOS-API-005": {
       "rule_id": "TIR-IOS-API-005",
@@ -770,7 +1499,26 @@
       "description": "API responses or schema models expose sensitive fields (password hashes, internal stack traces, secret keys) to mobile clients.",
       "remediation": "Filter response DTOs on the server and return generic client error payloads without stack traces.",
       "poc_template": "1. Review captured API response payload at `{location}` for internal stack traces, SQL errors, or unmasked sensitive fields.\n2. Observed: {evidence}",
-      "patching_recommendation": "Return sanitized response DTOs containing only fields required by the mobile UI, disable verbose debug exceptions in production API servers, and return generic correlation-ID error responses."
+      "patching_recommendation": "Return sanitized response DTOs containing only fields required by the mobile UI, disable verbose debug exceptions in production API servers, and return generic correlation-ID error responses.",
+      "impact": "Sensitive credentials, tokens, PII, stack traces, or internal cloud build/infrastructure headers in API responses leak secrets and aid targeted exploitation.",
+      "likelihood": "High",
+      "owasp_mobile_top10": "M4: Insufficient Input/Output Validation",
+      "compliance_tags": [
+        "OWASP MASVS v2.0",
+        "OWASP API Top 10",
+        "PCI-DSS v4.0 Req 3/6",
+        "DPDP Act",
+        "GDPR",
+        "RBI Digital Payment Security Controls",
+        "NPCI Mobile App Security Guidelines",
+        "SEBI CSCRF"
+      ],
+      "references": [
+        "OWASP MASTG-TEST-0066",
+        "CWE-209",
+        "OWASP API3:2023 Broken Object Property Level Auth"
+      ],
+      "maswe_id": "MASWE-0005"
     }
   }
 }

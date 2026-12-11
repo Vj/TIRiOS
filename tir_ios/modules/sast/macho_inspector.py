@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 import lief
 
 from tir_ios.core.models import Finding
@@ -63,6 +63,46 @@ class MachOInspector:
                     libs.add(str(name))
         return sorted(libs)
 
+    def get_resilience_coverage(self) -> Dict[str, Any]:
+        """Statically inventories jailbreak, anti-debug, anti-Frida, and App Attest indicators in Mach-O."""
+        all_imports: Set[str] = set()
+        all_cstrings: Set[str] = set()
+        for binary in self.fat_binary:
+            all_imports.update(sym.name for sym in binary.imported_symbols)
+            all_cstrings.update(self._extract_cstrings(binary))
+
+        corpus = "\n".join(sorted(all_imports | all_cstrings))
+        low_corpus = corpus.lower()
+
+        jb_tokens = [
+            tok for tok in ("/Applications/Cydia.app", "/var/jb", "Sileo.app", "cydia://", "MobileSubstrate", "libhooker", "ElleKit", "_fork")
+            if tok.lower() in low_corpus or tok in all_imports
+        ]
+        debug_tokens = [tok for tok in ("_sysctl", "_ptrace", "PT_DENY_ATTACH") if tok in all_imports or tok in all_cstrings]
+        frida_tokens = [tok for tok in ("FridaGadget", "frida-agent", "LIBFRIDA", "27042") if tok.lower() in low_corpus]
+        attest_tokens = [tok for tok in ("DCAppAttestService", "DeviceCheck") if tok in all_cstrings or tok in all_imports]
+
+        checks = {
+            "jailbreak_detection": bool(jb_tokens),
+            "anti_debug": bool(debug_tokens),
+            "anti_frida": bool(frida_tokens),
+            "app_attest": bool(attest_tokens),
+        }
+        present = [k for k, v in checks.items() if v]
+        gaps = [k for k, v in checks.items() if not v]
+        status = "Strong" if len(present) >= 3 else ("Partial" if present else "Absent")
+        return {
+            "overall_status": status,
+            "present_controls": present,
+            "coverage_gaps": gaps,
+            "detected_indicators": {
+                "jailbreak": jb_tokens,
+                "anti_debug": debug_tokens,
+                "anti_frida": frida_tokens,
+                "app_attest": attest_tokens,
+            },
+        }
+
     def get_binary_metadata(self) -> Dict[str, object]:
         slices = []
         for binary in self.fat_binary:
@@ -82,6 +122,64 @@ class MachOInspector:
             "architectures": self.get_architectures(),
             "linked_libraries": self.get_linked_libraries(),
             "slices": slices,
+            "resilience_coverage": self.get_resilience_coverage(),
+            "class_dump_surface": self.extract_class_dump_surface(),
+        }
+
+    def extract_class_dump_surface(self) -> Dict[str, Any]:
+        """Extracts exposed Obj-C class/method names and Swift symbol metadata to guide manual audit & rule writing."""
+        objc_classes: Set[str] = set()
+        objc_methods: Set[str] = set()
+        swift_symbols: Set[str] = set()
+
+        for binary in self.fat_binary:
+            for section in getattr(binary, "sections", []):
+                sec_name = getattr(section, "name", "")
+                if sec_name not in {"__objc_classname", "__objc_methname"}:
+                    continue
+                raw = bytes(getattr(section, "content", b""))
+                for chunk in raw.split(b"\x00"):
+                    if len(chunk) < 3:
+                        continue
+                    try:
+                        decoded = chunk.decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        continue
+                    if not decoded:
+                        continue
+                    if sec_name == "__objc_classname":
+                        objc_classes.add(decoded)
+                    else:
+                        objc_methods.add(decoded)
+
+            for sym in getattr(binary, "symbols", []) or []:
+                name = str(getattr(sym, "name", "") or "")
+                if name.startswith(("$s", "_$s", "_TtC", "_OBJC_CLASS_$_")):
+                    swift_symbols.add(name)
+
+        all_tokens = sorted(objc_classes | objc_methods | swift_symbols)
+        auth_hits = [s for s in all_tokens if any(k in s.lower() for k in ("auth", "login", "biometric", "lacontext", "otp", "token", "session", "pin"))][:40]
+        payment_hits = [s for s in all_tokens if any(k in s.lower() for k in ("pay", "checkout", "card", "razorpay", "stripe", "upi", "transfer", "wallet"))][:40]
+        crypto_hits = [s for s in all_tokens if any(k in s.lower() for k in ("crypt", "cipher", "aes", "keychain", "hmac", "sign"))][:40]
+        debug_hits = [s for s in all_tokens if any(k in s.lower() for k in ("debug", "jailbreak", "frida", "bypass", "mock", "tamper", "ssl"))][:40]
+
+        return {
+            "objc_classes_count": len(objc_classes),
+            "objc_methods_count": len(objc_methods),
+            "swift_symbols_count": len(swift_symbols),
+            "objc_classes_sample": sorted(objc_classes)[:60],
+            "objc_methods_sample": sorted(objc_methods)[:80],
+            "swift_symbols_sample": sorted(swift_symbols)[:60],
+            "categorized_highlights": {
+                "auth": auth_hits,
+                "payment": payment_hits,
+                "crypto_keychain": crypto_hits,
+                "debug_resilience": debug_hits,
+            },
+            "manual_testing_aid_disclaimer": (
+                "Manual reverse-engineering and rule-authoring aid only; keyword grouping carries naming false positives "
+                "and is not reported as an automated security finding."
+            ),
         }
 
     @classmethod
@@ -144,7 +242,7 @@ class MachOInspector:
             findings.extend(self._check_debug_symbols(binary, arch, rel_loc))
             findings.extend(self._check_segment_protections(binary, arch, rel_loc))
             findings.extend(self._check_rpath_libraries(binary, arch, rel_loc))
-            findings.extend(self._check_unsafe_apis(imported_symbols, arch, rel_loc))
+            findings.extend(self._check_unsafe_apis(binary, imported_symbols, arch, rel_loc))
             findings.extend(self._check_weak_crypto(binary, imported_symbols, arch, rel_loc))
 
         return findings
@@ -293,7 +391,7 @@ class MachOInspector:
         return results
 
     def _check_unsafe_apis(
-        self, imports: Set[str], arch: str, location: str
+        self, binary: lief.MachO.Binary, imports: Set[str], arch: str, location: str
     ) -> List[Finding]:
         results: List[Finding] = []
         matched = sorted(imports.intersection(UNSAFE_C_FUNCTIONS.keys()))
@@ -308,6 +406,16 @@ class MachOInspector:
                     location=location,
                     evidence=details,
                     title_suffix=f"[{arch}]",
+                )
+            )
+        cstrings = self._extract_cstrings(binary)
+        if any("UIWebView" in tok for tok in imports | cstrings):
+            results.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-SAST-030",
+                    location=location,
+                    evidence="Deprecated UIWebView class/symbol referenced in binary; migrate to hardened WKWebView.",
+                    title_suffix=f"(Deprecated UIWebView Referenced) [{arch}]",
                 )
             )
         return results

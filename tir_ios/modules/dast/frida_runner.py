@@ -2,8 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-import frida
+try:
+    import frida
+    _FRIDA_INVALID_OP: type[Exception] = frida.InvalidOperationError
+except ImportError:
+    frida = None  # type: ignore[assignment]
+    _FRIDA_INVALID_OP = Exception
 
+from tir_ios.core.exceptions import ToolUnavailableError
 from tir_ios.core.models import Finding
 from tir_ios.core.rule_registry import RuleRegistry
 
@@ -13,6 +19,10 @@ CHECK_TYPE_TO_RULE_ID: Dict[str, str] = {
     "WEBVIEW_FILE_ACCESS": "TIR-IOS-DAST-011",
     "BIOMETRIC_BOOLEAN_ONLY": "TIR-IOS-DAST-012",
     "PASTEBOARD_GLOBAL_WRITE": "TIR-IOS-DAST-013",
+    "USERDEFAULTS_SECRET_WRITE": "TIR-IOS-DAST-002",
+    "FILE_WEAK_PROTECTION": "TIR-IOS-DAST-003",
+    "KEYBOARD_CACHE_EXPOSED": "TIR-IOS-DAST-005",
+    "DEEP_LINK_SINK_REACHED": "TIR-IOS-DAST-010",
 }
 
 
@@ -50,6 +60,8 @@ class FridaRuntimeAuditor:
         return self._pid
 
     def start(self, spawn: bool = True, resume: bool = True) -> None:
+        if frida is None:
+            raise ToolUnavailableError("frida Python bindings are not installed; install with `pip install '.[dast]'`.")
         self._device = frida.get_device(self.udid) if self.udid else frida.get_usb_device(timeout=5)
         agent_source = self.agent_path.read_text(encoding="utf-8")
 
@@ -82,13 +94,17 @@ class FridaRuntimeAuditor:
         if self._script:
             try:
                 self._script.unload()
-            except frida.InvalidOperationError:
+            except _FRIDA_INVALID_OP:
                 pass
         if self._session:
             try:
                 self._session.detach()
-            except frida.InvalidOperationError:
+            except _FRIDA_INVALID_OP:
                 pass
+        return list(self._findings)
+
+    def get_findings(self) -> List[Finding]:
+        """Return deduplicated runtime findings collected so far."""
         return list(self._findings)
 
     def _on_message(self, message: dict, _data: object) -> None:

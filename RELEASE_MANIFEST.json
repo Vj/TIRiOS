@@ -25,7 +25,7 @@
     "X-TIRiOS-Token CSRF protection, workspace root confinement, 1MB body limit, and CSP/nosniff/DENY headers on the local dashboard",
     "Automatic secret redaction in audit logs and EvidenceManager storage, plus SHA-256 chain-of-custody verification for evidence folders and ZIP packages",
     "SQLite v3 schema with in-place v1/v2->v3 migration, WAL journaling, foreign-key integrity checks, and atomic backup export",
-    "Capability-gated OWASP MASVS/MASTG test case evaluation and FIRST CVSS v4.0 scoring with consolidated POC & patching guidance"
+    "Capability-gated OWASP MASVS/MASTG test case evaluation, OWASP Mobile Top 10 (2024) & compliance mapping, FIRST CVSS v4.0 scoring, and consolidated POC, Impact/Likelihood & patching guidance"
   ],
   "standalone_scripts": [
     "scripts/ios_flutter_audit.py",

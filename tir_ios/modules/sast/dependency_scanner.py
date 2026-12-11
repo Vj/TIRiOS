@@ -3,12 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import plistlib
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 import uuid
 
 from tir_ios.core.exceptions import ToolUnavailableError
+from tir_ios.core.ipa_extractor import safe_plist_loads
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 
@@ -70,7 +70,7 @@ class DependencyAndSBOMScanner:
                     info_p = item / "Info.plist"
                     if info_p.is_file():
                         try:
-                            pl = plistlib.loads(info_p.read_bytes())
+                            pl = safe_plist_loads(info_p.read_bytes(), str(info_p.name))
                             version = str(pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or "Unknown")
                         except Exception:
                             pass
@@ -124,7 +124,7 @@ class DependencyAndSBOMScanner:
         self.components = list(comps.values())
         return list(self.components)
 
-    def run_all(self) -> List[Finding]:
+    def run_all(self, offline_mode: bool = True, query_osv: bool = False) -> List[Finding]:
         components = self.discover_components()
         findings: List[Finding] = []
         self.evaluation_log = []
@@ -189,6 +189,62 @@ class DependencyAndSBOMScanner:
                     {"name": name, "version": version, "relationship": relationship, "status": "Vulnerable"}
                 )
 
+        if query_osv and not offline_mode and components:
+            findings.extend(self.query_osv_vulnerabilities(components, offline_mode=offline_mode))
+
+        return findings
+
+    def query_osv_vulnerabilities(
+        self,
+        components: Optional[List[Dict[str, Any]]] = None,
+        offline_mode: bool = True,
+        requester: Any = None,
+    ) -> List[Finding]:
+        """Optionally queries OSV.dev batch API for known CocoaPods CVEs when offline_mode=False."""
+        if offline_mode:
+            raise ToolUnavailableError("OSV.dev lookup is disabled in offline mode (pass --online).")
+        target_comps = [c for c in (components or self.components) if c.get("version") and c.get("version") != "Unknown"]
+        if not target_comps:
+            return []
+
+        payload = {
+            "queries": [
+                {"package": {"name": str(c["name"]), "ecosystem": "CocoaPods"}, "version": str(c["version"])}
+                for c in target_comps[:100]
+            ]
+        }
+        try:
+            if requester is not None:
+                resp_data = requester(payload)
+            else:
+                from urllib.request import Request, urlopen
+
+                req = Request(
+                    "https://api.osv.dev/v1/querybatch",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req, timeout=4) as resp:
+                    resp_data = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8"))
+        except Exception:
+            return []
+
+        findings: List[Finding] = []
+        for comp, result in zip(target_comps, (resp_data or {}).get("results", [])):
+            for vuln in (result or {}).get("vulns", [])[:5]:
+                vid = str(vuln.get("id") or "OSV-UNKNOWN")
+                summary = str(vuln.get("summary") or "Known vulnerability reported in OSV.dev.")[:200]
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-SC-001",
+                        location=str(comp.get("location", comp["name"])),
+                        evidence=f"{comp['name']} v{comp['version']} matched OSV advisory {vid}: {summary}",
+                        title_suffix=f"({comp['name']} {comp['version']} - {vid})",
+                        affected_component=str(comp["name"]),
+                        affected_version=str(comp["version"]),
+                    )
+                )
         return findings
 
     def generate_sbom(

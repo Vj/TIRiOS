@@ -39,7 +39,7 @@ class KeychainAndSnapshotAuditor:
         location = payload.get("location", "Runtime")
         evidence = payload.get("evidence", "")
 
-        if check_type == "KEYCHAIN_WEAK_ACCESSIBILITY":
+        if check_type in {"KEYCHAIN_WEAK_ACCESSIBILITY", "KEYCHAIN_MISSING_ACL"}:
             self._add_unique("TIR-IOS-DAST-004", location, evidence)
         elif check_type == "SNAPSHOT_NOT_OBSCURED":
             self._add_unique("TIR-IOS-DAST-005", location, evidence)
@@ -69,6 +69,16 @@ class KeychainAndSnapshotAuditor:
                     evidence=(
                         f"Account '{account}' has kSecAttrSynchronizable=true (iCloud Keychain sync enabled). "
                         "Disable iCloud sync for local authentication secrets."
+                    ),
+                )
+            has_acl_field = "acco" in entry or "kSecAttrAccessControl" in entry
+            acl_val = entry.get("acco") if "acco" in entry else entry.get("kSecAttrAccessControl")
+            if has_acl_field and not acl_val:
+                self._add_unique(
+                    rule_id="TIR-IOS-DAST-004",
+                    location=f"iOS Keychain (Service: {service})",
+                    evidence=(
+                        f"Account '{account}' omits kSecAttrAccessControl biometric/passcode ACL protection."
                     ),
                 )
         return self.get_findings()

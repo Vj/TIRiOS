@@ -115,6 +115,41 @@ if (ObjC.available) {
             });
         }
 
+        // Observe URLSession authentication challenge delegates + TrustKit/Alamofire pinning stacks
+        try {
+            const resolver = new ApiResolver('objc');
+            resolver.enumerateMatches('-[* URLSession:*didReceiveChallenge:completionHandler:]', {
+                onMatch(match) {
+                    Interceptor.attach(match.address, {
+                        onEnter(args) {
+                            try {
+                                const challenge = args[4] && !args[4].isNull() ? new ObjC.Object(args[4]) : null;
+                                const space = challenge ? challenge.protectionSpace() : null;
+                                const method = space && space.authenticationMethod ? space.authenticationMethod().toString() : 'Unknown';
+                                const host = space && space.host ? space.host().toString() : '';
+                                if (method.includes('ServerTrust')) {
+                                    send({
+                                        category: 'TIR_TRUST_EVENT',
+                                        api: match.name,
+                                        tls_stack: 'URLSessionDelegate',
+                                        host: host,
+                                    });
+                                }
+                            } catch (_) {}
+                        }
+                    });
+                },
+                onComplete() {}
+            });
+        } catch (_) {}
+
+        if (ObjC.classes.TSKPinningValidator) {
+            send({ category: 'TIR_TRUST_EVENT', api: 'TSKPinningValidator', tls_stack: 'TrustKit' });
+        }
+        if (ObjC.classes.ServerTrustManager || Object.keys(ObjC.classes).some((n) => n.includes('ServerTrustEvaluating'))) {
+            send({ category: 'TIR_TRUST_EVENT', api: 'ServerTrustManager', tls_stack: 'Alamofire' });
+        }
+
         const flutterMod = Process.findModuleByName('Flutter');
         if (flutterMod) {
             send({ category: 'TIR_TRUST_EVENT', api: 'Flutter.framework', tls_stack: 'BoringSSL' });

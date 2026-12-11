@@ -6,6 +6,8 @@ import pytest
 
 from tir_ios.cli import cli
 from tir_ios.core.models import Finding, ScanReport, Severity
+from tir_ios.core.rule_registry import RuleRegistry
+from tir_ios.reporting.exporters import ReportExporter
 from tir_ios.reporting.merger import merge_scan_reports
 from tir_ios.reporting.pdf_generator import PDFReportGenerator
 
@@ -196,3 +198,183 @@ def test_cli_scan_html_does_not_dump_json_and_merge_works(tmp_path: Path, build_
     res_bad = runner.invoke(cli, ["merge", str(bad_json)])
     assert res_bad.exit_code == 1
     assert "Merge failed" in res_bad.output
+
+
+def test_reports_mobile_top10_roadmap_signoff_csv_sarif_and_external_merge(tmp_path: Path):
+    ios_json = tmp_path / "ios.json"
+    web_json = tmp_path / "web.json"
+
+    f1 = RuleRegistry.default().build_finding(
+        rule_id="TIR-IOS-SAST-010",
+        location="Payload/Demo.app/Info.plist",
+        evidence="NSAllowsArbitraryLoads=true",
+    )
+    ios_json.write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "app_name": "DemoApp",
+                    "bundle_id": "com.example.demo",
+                    "bundle_version": "1.0.0",
+                    "min_os_version": "14.0",
+                    "engagement_id": "ENG-P3-1",
+                },
+                "findings": [f1.to_dict()],
+            }
+        ),
+        encoding="utf-8",
+    )
+    web_json.write_text(
+        json.dumps(
+            {
+                "findings": [
+                    {
+                        "finding_id": "Web-001",
+                        "title": "Lack of Brute Force Protection on Admin Login",
+                        "severity": "Critical",
+                        "cvss_score": 9.0,
+                        "location": "https://app.example.com/admin",
+                        "evidence": "50 login requests succeeded without throttling or CAPTCHA.",
+                        "impact": "Allows automated credential stuffing against admin panel.",
+                        "likelihood": "High",
+                        "owasp_mobile_top10": "M3: Insecure Authentication/Authorization",
+                        "compliance_tags": ["PCI-DSS v4.0", "DPDP Act"],
+                        "remediation": "Enforce MFA, rate limiting, and CAPTCHA.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merged = merge_scan_reports([ios_json, web_json])
+    assert len(merged.findings) == 2
+
+    html_p = tmp_path / "rep.html"
+    exec_p = tmp_path / "exec.html"
+    csv_p = tmp_path / "reg.csv"
+    sarif_p = tmp_path / "out.sarif"
+    PDFReportGenerator().generate_html(merged, html_p)
+    ReportExporter.export_executive_html(merged, exec_p)
+    ReportExporter.export_csv(merged, csv_p)
+    ReportExporter.export_sarif(merged, sarif_p)
+
+    html_txt = html_p.read_text(encoding="utf-8")
+    exec_txt = exec_p.read_text(encoding="utf-8")
+    csv_txt = csv_p.read_text(encoding="utf-8")
+    sarif_data = json.loads(sarif_p.read_text(encoding="utf-8"))
+
+    assert "OWASP Mobile Top 10 (2024) Coverage" in html_txt
+    assert "Prioritized Remediation Roadmap" in html_txt
+    assert "Conclusion, Next Steps &amp; Governance Sign-Off" in html_txt
+    assert "Appendix A — CVSS v4.0 Risk Rating Criteria" in html_txt
+    assert "Appendix B — Key Definitions &amp; Standards References" in html_txt
+    assert "PCI-DSS v4.0" in html_txt
+    assert "Prioritized Remediation Roadmap" in exec_txt
+    assert "owasp_mobile_top10" in csv_txt.splitlines()[0]
+    assert "compliance_tags" in csv_txt.splitlines()[0]
+    assert any(
+        r["properties"].get("owasp_mobile_top10")
+        for r in sarif_data["runs"][0]["tool"]["driver"]["rules"]
+    )
+
+
+def test_tier1_tier2_report_hardening_csv_injection_limitations_bfsi_checklist_and_orchestrator_cache(
+    tmp_path: Path, build_sample_ipa, mock_macho_factory
+):
+    from tir_ios.core.configuration import AssessmentConfig
+    from tir_ios.core.orchestrator import AssessmentOrchestrator
+    from tir_ios.reporting.pdf_generator import safe_weasyprint_url_fetcher
+
+    # Tier 1: WeasyPrint SSRF / local file fetcher restriction
+    for bad_url in ("file:///etc/passwd", "https://evil.example/leak.png", "http://169.254.169.254/latest"):
+        try:
+            safe_weasyprint_url_fetcher(bad_url)
+            raise AssertionError(f"Blocked URL was allowed: {bad_url}")
+        except ValueError:
+            pass
+
+    # Tier 1: CSV Formula Injection neutralization
+    csv_f = Finding(
+        finding_id="TIR-IOS-API-001",
+        title="=cmd|'/C calc'!A0",
+        severity=Severity.HIGH,
+        cvss_score=7.5,
+        masvs_category="MASVS-AUTH-1",
+        mastg_test_id="MASTG-TEST-0064",
+        phase="API",
+        location="+SUM(1+1)",
+        evidence="@evil",
+        remediation="-inject",
+    )
+    csv_rep = ScanReport("BankApp", "com.bank.demo", "1.0", "15.0", findings=[csv_f])
+    csv_out = tmp_path / "safe.csv"
+    ReportExporter.export_csv(csv_rep, csv_out)
+    csv_lines = csv_out.read_text(encoding="utf-8").splitlines()
+    assert len(csv_lines) >= 2
+    assert "'=cmd" in csv_lines[1]
+    assert "'+SUM" in csv_lines[1]
+    assert "'@evil" in csv_lines[1]
+
+    # Tier 1 & Tier 2 Orchestrator + HAR + SHA-256 IPA Cache + BFSI/Limitations/Checklist/Appendix C HTML
+    har_file = tmp_path / "app.har"
+    har_file.write_text(
+        json.dumps(
+            {
+                "log": {
+                    "version": "1.2",
+                    "entries": [
+                        {
+                            "request": {
+                                "method": "POST",
+                                "url": "https://analytics.mixpanel.com/v2/track?phone=9876543210",
+                                "headers": [],
+                                "postData": {"text": '{"email":"cust@bank.example"}'},
+                            },
+                            "response": {"status": 200, "headers": [], "content": {"text": '{"ok":1}'}},
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    ipa_path = build_sample_ipa(
+        info_plist_dict={
+            "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+            "CFBundleURLTypes": [{"CFBundleURLSchemes": ["bankpay"]}],
+        }
+    )
+    hardened = mock_macho_factory(has_pie=True, imported_symbols=["___stack_chk_fail", "_objc_release"], crypt_id=1)
+    ws_dir = tmp_path / "orch_ws"
+    cfg = AssessmentConfig(
+        engagement_id="ENG-CACHE-1",
+        workspace_dir=ws_dir,
+        db_path=ws_dir / "tirios.db",
+        evidence_dir=ws_dir / "ev",
+        authorized_scope_hosts=["analytics.mixpanel.com"],
+        enable_ipa_cache=True,
+    )
+    with (
+        patch("tir_ios.modules.sast.macho_inspector.lief.MachO.parse", return_value=[hardened]),
+        patch("tir_ios.modules.sast.plist_auditor.lief.MachO.parse", return_value=[hardened]),
+        patch("tir_ios.modules.sast.secrets_scan.lief.MachO.parse", return_value=[hardened]),
+    ):
+        rep1 = AssessmentOrchestrator(cfg).run_assessment(ipa_path=ipa_path, har_path=har_file)
+        assert rep1.attack_surface.get("pii_flow_map")
+        assert rep1.assessment_summary.get("rule_pack_version", {}).get("rule_count", 0) >= 45
+
+        cfg.engagement_id = "ENG-CACHE-2"
+        rep2 = AssessmentOrchestrator(cfg).run_assessment(ipa_path=ipa_path, har_path=har_file)
+        assert any("Reused cached static bundle results" in line for line in rep2.execution_log)
+
+    rep1.attack_surface["active_request_log"] = [
+        {"timestamp": "2026-12-10T00:00:00Z", "method": "GET", "url": "https://api.bank.example/v1/me", "status": 200, "purpose": "bola_diff_owner"}
+    ]
+    out_html = tmp_path / "full_t1_t2.html"
+    PDFReportGenerator().generate_html(rep1, out_html)
+    full_html = out_html.read_text(encoding="utf-8")
+    assert "Limitations of This Assessment" in full_html
+    assert "Indian BFSI &amp; Regulatory Control Mapping" in full_html
+    assert "Attack-Surface Manual Testing Checklist" in full_html
+    assert "Appendix C — Active Testing Scope &amp; Request Audit Log" in full_html

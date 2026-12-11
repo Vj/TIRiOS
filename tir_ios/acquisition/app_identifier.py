@@ -4,13 +4,12 @@ from dataclasses import dataclass, field, asdict
 import hashlib
 import json
 from pathlib import Path
-import plistlib
 import re
 from typing import Any, Dict, List, Optional
 import lief
 
 from tir_ios.core.exceptions import AcquisitionError
-from tir_ios.core.ipa_extractor import IPAWorkspace
+from tir_ios.core.ipa_extractor import IPAWorkspace, safe_plist_loads
 
 
 @dataclass
@@ -89,8 +88,7 @@ class ApplicationIdentifier:
         if not info_path.is_file():
             raise AcquisitionError(f"Missing Info.plist in bundle: {bundle}")
 
-        with open(info_path, "rb") as f:
-            info = plistlib.load(f)
+        info = safe_plist_loads(info_path.read_bytes(), str(info_path.name))
 
         exe_name = str(info.get("CFBundleExecutable", "")).strip()
         binary_path: Optional[Path] = Path(main_binary_path) if main_binary_path else None
@@ -117,7 +115,7 @@ class ApplicationIdentifier:
                         match = re.search(rb"<\?xml.*?</plist>", sig_bytes, flags=re.DOTALL)
                         if match:
                             try:
-                                entitlements = plistlib.loads(match.group(0))
+                                entitlements = safe_plist_loads(match.group(0), "entitlements")
                             except Exception:
                                 pass
                         break
@@ -193,7 +191,7 @@ class ApplicationIdentifier:
         info: Dict[str, Any] = {}
         for plist_candidate in root.rglob("Info.plist"):
             try:
-                info = plistlib.loads(plist_candidate.read_bytes())
+                info = safe_plist_loads(plist_candidate.read_bytes(), str(plist_candidate.name))
                 break
             except Exception:
                 continue
@@ -274,7 +272,7 @@ class ApplicationIdentifier:
         if not match:
             return {"present": True, "parsed": False}
         try:
-            plist_data = plistlib.loads(match.group(0))
+            plist_data = safe_plist_loads(match.group(0), "mobileprovision")
         except Exception:
             return {"present": True, "parsed": False}
 
@@ -327,7 +325,7 @@ class ApplicationIdentifier:
                 info_p = item / "Info.plist"
                 if info_p.is_file():
                     try:
-                        pl = plistlib.loads(info_p.read_bytes())
+                        pl = safe_plist_loads(info_p.read_bytes(), str(info_p.name))
                         version = str(pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or "Unknown")
                     except Exception:
                         pass
@@ -355,6 +353,8 @@ class ApplicationIdentifier:
             detected.append("Cordova / Capacitor")
         if "unityframework" in fw_names:
             detected.append("Unity")
+        if "mono" in fw_names or any("monosgen" in n or "xamarin" in n for n in fw_names) or (bundle / "assemblies").is_dir() or any(bundle.glob("*.dll")):
+            detected.append("Xamarin / .NET MAUI")
         if any(name.startswith("firebase") for name in fw_names) or (bundle / "GoogleService-Info.plist").is_file():
             detected.append("Firebase")
         if not detected:
@@ -363,21 +363,32 @@ class ApplicationIdentifier:
 
     @staticmethod
     def _discover_extensions(bundle: Path) -> List[Dict[str, Any]]:
-        plugins_dir = bundle / "PlugIns"
-        if not plugins_dir.is_dir():
-            return []
         extensions: List[Dict[str, Any]] = []
-        for ext in sorted(plugins_dir.glob("*.appex")):
-            ext_info: Dict[str, Any] = {"name": ext.name, "extension_point": "Unknown", "bundle_id": "Unknown"}
-            info_p = ext / "Info.plist"
-            if info_p.is_file():
-                try:
-                    pl = plistlib.loads(info_p.read_bytes())
-                    ext_info["bundle_id"] = str(pl.get("CFBundleIdentifier", "Unknown"))
-                    ns_ext = pl.get("NSExtension", {})
-                    if isinstance(ns_ext, dict):
-                        ext_info["extension_point"] = str(ns_ext.get("NSExtensionPointIdentifier", "Unknown"))
-                except Exception:
-                    pass
-            extensions.append(ext_info)
+        plugins_dir = bundle / "PlugIns"
+        if plugins_dir.is_dir():
+            for ext in sorted(plugins_dir.glob("*.appex")):
+                ext_info: Dict[str, Any] = {"name": ext.name, "type": "app_extension", "extension_point": "Unknown", "bundle_id": "Unknown"}
+                info_p = ext / "Info.plist"
+                if info_p.is_file():
+                    try:
+                        pl = safe_plist_loads(info_p.read_bytes(), str(info_p.name))
+                        ext_info["bundle_id"] = str(pl.get("CFBundleIdentifier", "Unknown"))
+                        ns_ext = pl.get("NSExtension", {})
+                        if isinstance(ns_ext, dict):
+                            ext_info["extension_point"] = str(ns_ext.get("NSExtensionPointIdentifier", "Unknown"))
+                    except Exception:
+                        pass
+                extensions.append(ext_info)
+        watch_dir = bundle / "Watch"
+        if watch_dir.is_dir():
+            for wapp in sorted(watch_dir.glob("*.app")):
+                w_info: Dict[str, Any] = {"name": wapp.name, "type": "watch_app", "extension_point": "com.apple.watchkit", "bundle_id": "Unknown"}
+                info_p = wapp / "Info.plist"
+                if info_p.is_file():
+                    try:
+                        pl = safe_plist_loads(info_p.read_bytes(), str(info_p.name))
+                        w_info["bundle_id"] = str(pl.get("CFBundleIdentifier", "Unknown"))
+                    except Exception:
+                        pass
+                extensions.append(w_info)
         return extensions

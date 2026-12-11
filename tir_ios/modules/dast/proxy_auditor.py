@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 import os
@@ -8,6 +10,10 @@ from urllib.parse import unquote
 
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
+from tir_ios.modules.api.api_analyzer import (
+    AUTH_PLAINTEXT_BODY_RE,
+    APIAnalyzer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,11 +142,31 @@ class ProxyTrafficAuditor:
                 for key, val in query.items():
                     decoded_val = unquote(str(val))
                     self._inspect_query_param(endpoint, str(key), decoded_val)
+
+            # 3. Check headers and request body for JWTs, Firebase API keys, and cleartext HTTP credentials
+            headers_obj = getattr(req, "headers", None) or {}
+            req_headers = {str(k): str(v) for k, v in headers_obj.items()} if hasattr(headers_obj, "items") else {}
+            req_body = str(getattr(req, "text", "") or "")[:8192]
+            if req_headers or req_body:
+                api_helper = APIAnalyzer(self.registry)
+                hdr_blob = "\n".join(f"{k}: {v}" for k, v in req_headers.items())
+                for f in api_helper.extract_and_inspect_jwts(f"{hdr_blob}\n{req_body}", location=f"{method} {endpoint}"):
+                    self._add_finding_instance(f)
+                if scheme.lower() == "http" and req_body:
+                    cred_keys = sorted({m.group(1).lower() for m in AUTH_PLAINTEXT_BODY_RE.finditer(req_body)})
+                    if cred_keys:
+                        self._add_unique(
+                            rule_id="TIR-IOS-DAST-021",
+                            location=endpoint,
+                            evidence=f"Credentials/OTP field(s) ({', '.join(cred_keys)}) transmitted in cleartext HTTP body.",
+                            title_suffix="(Plaintext Credential / OTP Over HTTP)",
+                            severity_override=Severity.HIGH,
+                        )
         except Exception as exc:
             logger.debug("request inspection failed: %s", exc)
 
     def response(self, flow: object) -> None:
-        """Inspects HTTP(S) responses for insecure redirects, permissive CORS, and error disclosure."""
+        """Inspects HTTP(S) responses via APIAnalyzer plus insecure redirect detection."""
         try:
             req = getattr(flow, "request", None)
             resp = getattr(flow, "response", None)
@@ -151,13 +177,15 @@ class ProxyTrafficAuditor:
             if not host or not self._is_in_scope(host):
                 return
 
+            method = str(getattr(req, "method", "GET")).upper()
             scheme = getattr(req, "scheme", "https")
             path = getattr(req, "path", "/").split("?")[0]
             endpoint = f"{scheme}://{host}{path}"
             status_code = int(getattr(resp, "status_code", 200))
-            headers = {str(k).lower(): str(v) for k, v in (getattr(resp, "headers", {}) or {}).items()}
+            headers = {str(k): str(v) for k, v in (getattr(resp, "headers", {}) or {}).items()}
+            headers_lower = {k.lower(): v for k, v in headers.items()}
 
-            location_hdr = headers.get("location", "")
+            location_hdr = headers_lower.get("location", "")
             if 300 <= status_code < 400 and location_hdr.lower().startswith("http://"):
                 self._add_unique(
                     rule_id="TIR-IOS-DAST-021",
@@ -167,44 +195,25 @@ class ProxyTrafficAuditor:
                     severity_override=Severity.HIGH,
                 )
 
-            if headers.get("access-control-allow-origin") == "*":
-                self._add_unique(
-                    rule_id="TIR-IOS-API-004",
-                    location=endpoint,
-                    evidence="Server response includes Access-Control-Allow-Origin: *",
-                    title_suffix="(Permissive CORS)",
-                )
-
-            body_text = str(getattr(resp, "text", "") or "")[:4096]
-            if any(m in body_text.lower() for m in ("traceback (most recent call last)", "stacktrace", "sqlstate[")):
-                self._add_unique(
-                    rule_id="TIR-IOS-API-005",
-                    location=endpoint,
-                    evidence=f"Verbose internal error/stack trace exposed in HTTP {status_code} response.",
-                    title_suffix="(Verbose Error Disclosure)",
-                )
-
-            if any(tok in path.lower() for tok in ("/login", "/signin", "/token", "/otp", "/auth")) and status_code in (200, 401, 403):
-                rate_headers = {"x-ratelimit-limit", "ratelimit-limit", "retry-after", "x-rate-limit-limit"}
-                if not rate_headers.intersection(headers.keys()):
-                    self._add_unique(
-                        rule_id="TIR-IOS-API-004",
-                        location=endpoint,
-                        evidence=f"Auth endpoint '{path}' responded HTTP {status_code} without standard rate-limit headers.",
-                        title_suffix="(Missing Rate-Limit Headers)",
-                    )
-
-            set_cookie = headers.get("set-cookie", "")
-            if set_cookie and scheme.lower() == "https":
-                sc_l = set_cookie.lower()
-                if "httponly" not in sc_l or "secure" not in sc_l:
-                    self._add_unique(
-                        rule_id="TIR-IOS-API-004",
-                        location=endpoint,
-                        evidence=f"Set-Cookie header on auth/API response missing HttpOnly or Secure attribute: {set_cookie[:80]}",
-                        title_suffix="(Insecure Cookie Attributes)",
-                        severity_override=Severity.LOW,
-                    )
+            req_headers_obj = getattr(req, "headers", None) or {}
+            req_headers = {str(k): str(v) for k, v in req_headers_obj.items()} if hasattr(req_headers_obj, "items") else {}
+            req_body = str(getattr(req, "text", "") or "")[:8192]
+            resp_body = str(getattr(resp, "text", "") or "")[:8192]
+            api_findings = APIAnalyzer(self.registry).inspect_http_exchange(
+                method=method,
+                url=endpoint,
+                response_status=status_code,
+                response_headers=headers,
+                response_body=resp_body,
+                request_headers=req_headers,
+                request_body=req_body,
+            )
+            for f in api_findings:
+                # inspect_http_exchange prefixes location with METHOD ; keep clean endpoint for ProxyTrafficAuditor
+                f.location = endpoint
+                f.affected_component = endpoint
+                f.affected_locations = [endpoint]
+                self._add_finding_instance(f)
         except Exception as exc:
             logger.debug("response inspection failed: %s", exc)
 
@@ -269,6 +278,13 @@ class ProxyTrafficAuditor:
             "findings": [f.to_dict() for f in self._findings],
         }
         out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _add_finding_instance(self, finding: Finding) -> None:
+        fp = (finding.finding_id, finding.location, finding.evidence)
+        if fp in self._seen:
+            return
+        self._seen.add(fp)
+        self._findings.append(finding)
 
     def _add_unique(
         self,

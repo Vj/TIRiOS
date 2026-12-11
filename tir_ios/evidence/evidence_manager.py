@@ -17,7 +17,8 @@ _MASK_PATTERNS = [
     (re.compile(r"\b(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}\b"), lambda m: f"{m.group(0)[:4]}...{m.group(0)[-4:]}"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), lambda m: f"{m.group(0)[:8]}...{m.group(0)[-4:]}"),
     (re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{24,99}\b"), lambda m: f"{m.group(0)[:8]}...{m.group(0)[-4:]}"),
-    (re.compile(r"(?i)((?:password|passwd|pwd|secret|access_token|refresh_token|api_key)['\"]?\s*[:=]\s*['\"]?)([^\s&\"',}{]{6,})"), lambda m: f"{m.group(1)}{m.group(2)[:2]}****"),
+    (re.compile(r"\brzp_(?:live|test)_[0-9A-Za-z]{14,}\b"), lambda m: f"{m.group(0)[:8]}...{m.group(0)[-4:]}"),
+    (re.compile(r"(?i)((?:password|passwd|pwd|secret|access_token|refresh_token|api_key|otp|pin_code)['\"]?\s*[:=]\s*['\"]?)([^\s&\"',}{]{4,})"), lambda m: f"{m.group(1)}{m.group(2)[:2]}****"),
 ]
 
 

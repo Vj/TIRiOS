@@ -8,23 +8,27 @@ version = "1.0.0"
 description = "TIRiOS - Enterprise iOS Application Security Assessment & Penetration Testing Platform"
 requires-python = ">=3.11"
 dependencies = [
-    "lief>=0.15.0",
-    "click>=8.1.7",
-    "Jinja2>=3.1.4",
+    "lief>=0.15.0,<1.0",
+    "click>=8.1.7,<9.0",
+    "Jinja2>=3.1.4,<4.0",
+    "PyYAML>=6.0,<7.0",
+    "defusedxml>=0.7.1,<1.0",
+    "cryptography>=42.0.0,<47.0",
 ]
 
 [project.optional-dependencies]
 dast = [
-    "pymobiledevice3>=4.0.0",
-    "frida>=16.0.0",
-    "frida-tools>=12.0.0",
-    "mitmproxy>=10.0.0",
+    "pymobiledevice3>=4.0.0,<6.0",
+    "frida>=16.0.0,<18.0",
+    "frida-tools>=12.0.0,<15.0",
+    "mitmproxy>=10.0.0,<12.0",
 ]
 reporting = [
-    "weasyprint>=62.0",
+    "weasyprint>=62.0,<72.0",
 ]
 dev = [
-    "pytest>=8.0.0",
+    "pytest>=8.0.0,<9.0",
+    "pip-audit>=2.7.0,<3.0",
 ]
 all = [
     "tir-ios[dast,reporting,dev]",
@@ -44,3 +48,7 @@ tir_ios = [
     "modules/dast/agents/*.js",
     "reporting/templates/*.j2",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

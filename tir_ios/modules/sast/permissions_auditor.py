@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, asdict
 from pathlib import Path
-import plistlib
 from typing import Any, Dict, List, Optional
 
+from tir_ios.core.ipa_extractor import safe_plist_loads
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 
@@ -128,12 +128,14 @@ class PermissionsPrivacyAuditor:
         frameworks: Optional[List[Dict[str, str]]] = None,
         observed_runtime_permissions: Optional[List[str]] = None,
         registry: RuleRegistry | None = None,
+        main_binary_path: Optional[Path] = None,
     ):
         self.app_dir = Path(app_dir) if app_dir else None
         self.info_plist = info_plist
         self.frameworks = frameworks or []
         self.observed_runtime_permissions = set(observed_runtime_permissions or [])
         self.registry = registry or RuleRegistry.default()
+        self.main_binary_path = Path(main_binary_path) if main_binary_path else None
 
     def build_inventory(self) -> List[PermissionRecord]:
         records: List[PermissionRecord] = []
@@ -207,6 +209,19 @@ class PermissionsPrivacyAuditor:
                 )
             )
 
+        vague_records = [r for r in records if "Vague Purpose String" in r.appears_necessary]
+        if vague_records:
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-PRIV-001",
+                    location=vague_records[0].related_component,
+                    evidence="Short/vague Info.plist usage descriptions (< 10 chars): "
+                    + "; ".join(f"{r.permission_id}='{r.declared_purpose}'" for r in vague_records),
+                    title_suffix="(Vague Usage Description)",
+                    severity_override=Severity.LOW,
+                )
+            )
+
         detected_trackers = [
             fw["name"]
             for fw in self.frameworks
@@ -222,6 +237,23 @@ class PermissionsPrivacyAuditor:
             )
 
         findings.extend(self.audit_privacy_manifests())
+        if self.main_binary_path is not None and self.main_binary_path.is_file():
+            coverage = self.audit_missing_privacy_manifests(self.app_dir, macho_path=self.main_binary_path)
+            missing_apis = coverage.get("missing_required_reason_categories", [])
+            if missing_apis:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-SAST-036",
+                        location=f"Payload/{self.app_dir.name}/PrivacyInfo.xcprivacy",
+                        evidence=(
+                            "Binary references Apple Required Reason API category/categories omitted from "
+                            f"PrivacyInfo.xcprivacy: {', '.join(missing_apis)}"
+                        ),
+                        title_suffix="(Missing Required Reason API Declaration)",
+                        severity_override=Severity.LOW,
+                    )
+                )
+
         return findings
 
     @staticmethod
@@ -231,7 +263,7 @@ class PermissionsPrivacyAuditor:
         root = Path(app_dir)
         for mpath in sorted(root.rglob("PrivacyInfo.xcprivacy")):
             try:
-                data = plistlib.loads(mpath.read_bytes())
+                data = safe_plist_loads(mpath.read_bytes(), "PrivacyInfo.xcprivacy")
             except Exception:
                 continue
             results.append(
@@ -246,8 +278,41 @@ class PermissionsPrivacyAuditor:
         return results
 
     @staticmethod
-    def audit_missing_privacy_manifests(app_dir: Path) -> Dict[str, Any]:
-        """Audits main bundle and embedded frameworks for iOS 17+ PrivacyInfo.xcprivacy coverage."""
+    def _detect_required_reason_api_usage(macho_path: Path) -> List[str]:
+        """Inspects Mach-O imports and __cstring tokens for Apple Required Reason API categories."""
+        categories: List[str] = []
+        try:
+            import lief
+
+            fat = lief.MachO.parse(str(macho_path))
+        except Exception:
+            return categories
+        if not fat:
+            return categories
+
+        tokens: set[str] = set()
+        for binary in fat:
+            tokens.update(getattr(sym, "name", "") or "" for sym in getattr(binary, "imported_symbols", []))
+            for sec in getattr(binary, "sections", []):
+                if getattr(sec, "name", "") == "__cstring":
+                    for chunk in bytes(getattr(sec, "content", b"")).split(b"\x00"):
+                        if len(chunk) >= 4:
+                            tokens.add(chunk.decode("utf-8", errors="ignore"))
+        joined = "\n".join(tokens)
+        cat_markers = {
+            "NSPrivacyAccessedAPICategoryUserDefaults": ("NSUserDefaults", "CFPreferences"),
+            "NSPrivacyAccessedAPICategoryFileTimestamp": ("NSURLCreationDateKey", "NSFileModificationDate", "_stat"),
+            "NSPrivacyAccessedAPICategorySystemBootTime": ("systemUptime", "kern.boottime"),
+            "NSPrivacyAccessedAPICategoryDiskSpace": ("volumeAvailableCapacityKey", "NSFileSystemFreeSize", "_statfs"),
+        }
+        for cat, needles in cat_markers.items():
+            if any(n in joined for n in needles):
+                categories.append(cat)
+        return sorted(categories)
+
+    @staticmethod
+    def audit_missing_privacy_manifests(app_dir: Path, macho_path: Optional[Path] = None) -> Dict[str, Any]:
+        """Audits main bundle, embedded frameworks, and Mach-O Required Reason API coverage."""
         root = Path(app_dir)
         manifests = PermissionsPrivacyAuditor.parse_privacy_manifests(root)
         app_has_manifest = (root / "PrivacyInfo.xcprivacy").is_file()
@@ -271,6 +336,13 @@ class PermissionsPrivacyAuditor:
                 if isinstance(entry, dict) and entry.get("NSPrivacyAccessedAPIType")
             }
         )
+        detected_api_usage: List[str] = []
+        missing_required_reason: List[str] = []
+        if macho_path is not None and Path(macho_path).is_file():
+            detected_api_usage = PermissionsPrivacyAuditor._detect_required_reason_api_usage(Path(macho_path))
+            declared_set = set(required_reason_apis)
+            missing_required_reason = [c for c in detected_api_usage if c not in declared_set]
+
         return {
             "app_has_privacy_manifest": app_has_manifest,
             "manifests_count": len(manifests),
@@ -278,6 +350,8 @@ class PermissionsPrivacyAuditor:
             "present_frameworks": present_frameworks,
             "missing_manifest_frameworks": missing_frameworks,
             "required_reason_apis_declared": required_reason_apis,
+            "detected_required_reason_api_usage": detected_api_usage,
+            "missing_required_reason_categories": missing_required_reason,
         }
 
     def audit_privacy_manifests(self) -> List[Finding]:
@@ -296,7 +370,7 @@ class PermissionsPrivacyAuditor:
 
         for mpath in manifests:
             try:
-                data = plistlib.loads(mpath.read_bytes())
+                data = safe_plist_loads(mpath.read_bytes(), "PrivacyInfo.xcprivacy")
             except Exception:
                 continue
             rel = f"Payload/{self.app_dir.name}/{mpath.relative_to(self.app_dir).as_posix()}"
@@ -317,6 +391,23 @@ class PermissionsPrivacyAuditor:
                         rule_id="TIR-IOS-PRIV-002",
                         location=rel,
                         evidence=f"PrivacyInfo.xcprivacy declares tracking domains: {', '.join(str(d) for d in domains[:10])}",
+                    )
+                )
+
+        if self.main_binary_path is not None and self.main_binary_path.is_file():
+            coverage = self.audit_missing_privacy_manifests(self.app_dir, macho_path=self.main_binary_path)
+            missing_apis = coverage.get("missing_required_reason_categories", [])
+            if missing_apis:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-SAST-036",
+                        location=f"Payload/{self.app_dir.name}/PrivacyInfo.xcprivacy",
+                        evidence=(
+                            "Binary references Apple Required Reason API category/categories omitted from "
+                            f"PrivacyInfo.xcprivacy: {', '.join(missing_apis)}"
+                        ),
+                        title_suffix="(Missing Required Reason API Declaration)",
+                        severity_override=Severity.LOW,
                     )
                 )
 

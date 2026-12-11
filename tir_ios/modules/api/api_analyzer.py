@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
+import socket
+import ssl
+import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
-import xml.etree.ElementTree as ET
+try:
+    import defusedxml.ElementTree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET
 
 from tir_ios.core.exceptions import AcquisitionError, ToolUnavailableError
 from tir_ios.core.models import Finding, Severity
@@ -20,9 +28,64 @@ from tir_ios.modules.api.yaml_loader import load_spec_file
 
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "options", "head"}
-SENSITIVE_RESPONSE_KEYS = {"password", "passwordhash", "secret", "secretkey", "privatekey", "ssn", "stacktrace", "traceback"}
+SENSITIVE_RESPONSE_KEYS = {
+    "password",
+    "passwordhash",
+    "passwd",
+    "pwd",
+    "secret",
+    "secretkey",
+    "privatekey",
+    "ssn",
+    "stacktrace",
+    "traceback",
+    "otp",
+}
+SENSITIVE_JWT_CLAIM_KEYS = {"password", "passwd", "pwd", "secret", "private_key", "api_key", "otp", "pin", "ssn"}
+PII_JWT_CLAIM_KEYS = {"email", "phone", "phone_no", "phone_number", "mobile", "dob", "pan", "aadhaar", "address"}
 MASS_ASSIGNMENT_KEYS = {"role", "roles", "isadmin", "is_admin", "admin", "balance", "permissions", "privilege"}
+BUSINESS_LOGIC_TAMPER_KEYS = {
+    "product_id",
+    "variant_id",
+    "sku",
+    "item_id",
+    "quantity",
+    "qty",
+    "price",
+    "amount",
+    "discount",
+    "coupon",
+    "total",
+    "subtotal",
+    "address_id",
+    "save_as",
+    "currency",
+}
 BOLA_PATH_PATTERN = re.compile(r"\{(?:id|user_?id|account_?id|order_?id|profile_?id)\}", re.IGNORECASE)
+JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])")
+AWS_ARN_RE = re.compile(r"\barn:aws:[a-z0-9-]+:[a-z0-9-]*:\d{0,12}:[^\s\"'<>]{2,120}", re.IGNORECASE)
+CLOUD_DISCLOSURE_HEADER_PREFIXES = ("x-amz-meta-", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version")
+APPLE_SYSTEM_HOST_SUFFIXES = (".apple.com", ".icloud.com", ".mzstatic.com", ".push.apple.com")
+SENSITIVE_CACHE_ROUTE_TOKENS = (
+    "/login",
+    "/token",
+    "/auth",
+    "/session",
+    "/profile",
+    "/otp",
+    "/verify",
+    "/order",
+    "/cart",
+    "/checkout",
+    "/address",
+    "/user",
+    "/account",
+    "/payment",
+)
+RATE_LIMIT_ROUTE_TOKENS = ("/login", "/signin", "/token", "/otp", "/verify", "/auth")
+AUTH_PLAINTEXT_BODY_RE = re.compile(
+    r'(?i)(?:"|\b)(password|passwd|pwd|otp|pin|cvv|card_number)["\']?\s*[:=]\s*["\']?([^"\'\s&,}{]{2,64})'
+)
 
 
 @dataclass
@@ -46,6 +109,7 @@ class AuthorizedTestAccount:
     owned_record_ids: List[str] = field(default_factory=list)
     allowed_endpoints: List[str] = field(default_factory=list)
     denied_endpoints: List[str] = field(default_factory=list)
+    in_scope_authorized: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -64,13 +128,61 @@ class APIAnalyzer:
     issues, and executes safe authorized multi-role API verification checks.
     """
 
-    def __init__(self, registry: RuleRegistry | None = None):
+    def __init__(
+        self,
+        registry: RuleRegistry | None = None,
+        allowed_scope_hosts: Optional[List[str]] = None,
+    ):
         self.registry = registry or RuleRegistry.default()
         self.endpoints: List[DiscoveredEndpoint] = []
         self.test_accounts: List[AuthorizedTestAccount] = []
         self.candidate_test_templates: List[Dict[str, Any]] = []
         self.traffic_summary: Dict[str, Any] = {}
         self.executed_active_tests: List[str] = []
+        self.allowed_scope_hosts: Set[str] = {h.strip().lower() for h in (allowed_scope_hosts or []) if h and h.strip()}
+        self.active_request_log: List[Dict[str, Any]] = []
+        self.observed_attestation_routes: Set[str] = set()
+        self.pii_flow_map: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _parse_safe_xml(raw_xml: str, source_name: str = "XML"):
+        if re.search(r"<!(?:DOCTYPE|ENTITY)", raw_xml, re.IGNORECASE):
+            raise AcquisitionError(f"Rejected {source_name} file containing DOCTYPE/ENTITY declarations.")
+        try:
+            return ET.fromstring(raw_xml)
+        except Exception as exc:
+            raise AcquisitionError(f"Invalid XML export '{source_name}': {exc}") from exc
+
+    def _send_audited_request(
+        self,
+        method: str,
+        url: str,
+        headers: Dict[str, str],
+        requester: Optional[Callable[[str, str, Dict[str, str]], Tuple[int, Dict[str, str], str]]] = None,
+        purpose: str = "active_check",
+    ) -> Tuple[int, Dict[str, str], str]:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if self.allowed_scope_hosts and host not in self.allowed_scope_hosts:
+            raise AcquisitionError(
+                f"Blocked out-of-scope active request to host '{host}' (allowed scope: {sorted(self.allowed_scope_hosts)})."
+            )
+        if len(self.active_request_log) >= 200:
+            raise AcquisitionError("Active testing request guardrail cap reached (max 200 requests per session).")
+        if requester is None:
+            time.sleep(0.05)  # Gentle rate cap for live endpoints
+        send_req = requester or self._default_requester
+        status, resp_hdrs, body = send_req(method.upper(), url, headers)
+        self.active_request_log.append(
+            {
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "method": method.upper(),
+                "url": url,
+                "status": int(status),
+                "purpose": purpose,
+            }
+        )
+        return status, resp_hdrs, body
 
     def register_test_account(self, account: AuthorizedTestAccount) -> None:
         self.test_accounts.append(account)
@@ -170,7 +282,7 @@ class APIAnalyzer:
                             )
                         )
 
-                    # Mass assignment & excessive exposure inside inline schema properties
+                    # Mass assignment, business logic tampering & excessive exposure inside inline schema properties
                     req_props, resp_props = self._extract_schema_properties(op)
                     mass_hits = [p for p in req_props if p.lower() in MASS_ASSIGNMENT_KEYS]
                     if mass_hits and method.lower() in {"post", "put", "patch"}:
@@ -180,6 +292,16 @@ class APIAnalyzer:
                                 location=f"{method.upper()} {path}",
                                 evidence=f"Privileged request body properties accepted: {', '.join(sorted(set(mass_hits)))}",
                                 title_suffix="(Mass Assignment Indicator)",
+                            )
+                        )
+                    biz_hits = [p for p in req_props if p.lower() in BUSINESS_LOGIC_TAMPER_KEYS]
+                    if biz_hits and method.lower() in {"post", "put", "patch"}:
+                        findings.append(
+                            self.registry.build_finding(
+                                rule_id="TIR-IOS-API-003",
+                                location=f"{method.upper()} {path}",
+                                evidence=f"Client-controllable commerce/workflow fields accepted ({', '.join(sorted(set(biz_hits)))}); verify server-side price/SKU enforcement.",
+                                title_suffix="(Business Logic / Pricing Tampering Surface)",
                             )
                         )
 
@@ -223,7 +345,80 @@ class APIAnalyzer:
                     severity_override=Severity.HIGH if "none" in alg.lower() else Severity.MEDIUM,
                 )
             )
+
+        if isinstance(claims, dict):
+            secret_keys = sorted(k for k in claims.keys() if str(k).lower() in SENSITIVE_JWT_CLAIM_KEYS and claims.get(k) not in (None, ""))
+            pii_keys = sorted(k for k in claims.keys() if str(k).lower() in PII_JWT_CLAIM_KEYS and claims.get(k) not in (None, ""))
+            exposed_claims = secret_keys + pii_keys
+            if exposed_claims:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-API-005",
+                        location=location,
+                        evidence=(
+                            "Decoded Base64 JWT payload contains sensitive unencrypted claim(s): "
+                            f"{', '.join(exposed_claims)}."
+                        ),
+                        title_suffix="(Sensitive Data in JWT Payload)",
+                        severity_override=Severity.HIGH if secret_keys else Severity.MEDIUM,
+                    )
+                )
         return findings
+
+    def extract_and_inspect_jwts(
+        self,
+        text: str,
+        location: str,
+        seen_tokens: Optional[Set[Tuple[str, str]]] = None,
+    ) -> List[Finding]:
+        """Extracts Bearer/JSON JWT tokens from HTTP payloads/headers and inspects each unique token."""
+        if not text:
+            return []
+        findings: List[Finding] = []
+        tracker = seen_tokens if seen_tokens is not None else set()
+        for match in JWT_TOKEN_RE.finditer(text):
+            tok = match.group(0)
+            key = (location, tok[:32])
+            if key in tracker:
+                continue
+            tracker.add(key)
+            findings.extend(self.inspect_jwt_token(tok, location=location))
+        return findings
+
+    @staticmethod
+    def _mask_token(val: str) -> str:
+        s = str(val or "")
+        if len(s) <= 8:
+            return s[:2] + "****"
+        return f"{s[:4]}...{s[-4:]}"
+
+    @staticmethod
+    def _find_sensitive_json_keys(payload_text: str) -> List[str]:
+        stripped = (payload_text or "").strip()
+        if not stripped or not stripped.startswith(("{", "[")):
+            return []
+        try:
+            obj = json.loads(stripped)
+        except Exception:
+            return []
+
+        found: Set[str] = set()
+
+        def _walk(node: Any, depth: int = 0) -> None:
+            if depth > 4:
+                return
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    kl = str(k).lower()
+                    if kl in SENSITIVE_RESPONSE_KEYS and v not in (None, "", False):
+                        found.add(str(k))
+                    _walk(v, depth + 1)
+            elif isinstance(node, list):
+                for item in node[:10]:
+                    _walk(item, depth + 1)
+
+        _walk(obj)
+        return sorted(found)
 
     def inspect_http_exchange(
         self,
@@ -232,15 +427,22 @@ class APIAnalyzer:
         response_status: int,
         response_headers: Dict[str, str],
         response_body: str = "",
+        request_headers: Optional[Dict[str, str]] = None,
+        request_body: str = "",
     ) -> List[Finding]:
         findings: List[Finding] = []
-        headers_lower = {k.lower(): v for k, v in response_headers.items()}
+        loc = f"{method.upper()} {url}"
+        headers_lower = {k.lower(): str(v) for k, v in response_headers.items()}
+        req_headers_lower = {k.lower(): str(v) for k, v in (request_headers or {}).items()}
+        parsed = urlparse(url)
+        path = parsed.path or "/"
+        path_lower = path.lower()
 
         if headers_lower.get("access-control-allow-origin") == "*":
             findings.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-API-004",
-                    location=f"{method.upper()} {url}",
+                    location=loc,
                     evidence="Response sets Access-Control-Allow-Origin: *",
                     title_suffix="(Permissive CORS)",
                 )
@@ -250,36 +452,204 @@ class APIAnalyzer:
             findings.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-API-004",
-                    location=f"{method.upper()} {url}",
+                    location=loc,
                     evidence="HTTPS API response omits Strict-Transport-Security (HSTS) header.",
                     title_suffix="(Missing HSTS Header)",
                     severity_override=Severity.LOW,
                 )
             )
 
-        if any(tok in url.lower() for tok in ("/login", "/token", "/auth", "/session", "/profile")) and response_status == 200:
+        if any(tok in path_lower for tok in SENSITIVE_CACHE_ROUTE_TOKENS) and response_status == 200:
             cache_ctrl = headers_lower.get("cache-control", "").lower()
             if "no-store" not in cache_ctrl:
                 findings.append(
                     self.registry.build_finding(
                         rule_id="TIR-IOS-API-004",
-                        location=f"{method.upper()} {url}",
+                        location=loc,
                         evidence=f"Sensitive endpoint lacks 'Cache-Control: no-store' (got '{cache_ctrl or 'unset'}').",
                         title_suffix="(Missing Cache-Control: no-store)",
                         severity_override=Severity.LOW,
                     )
                 )
 
-        body_lower = response_body.lower()
+        if any(tok in path_lower for tok in RATE_LIMIT_ROUTE_TOKENS) and response_status in (200, 401, 403):
+            rate_headers = {"x-ratelimit-limit", "ratelimit-limit", "retry-after", "x-rate-limit-limit"}
+            if not rate_headers.intersection(headers_lower.keys()):
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-API-004",
+                        location=loc,
+                        evidence=f"Auth endpoint '{path}' responded HTTP {response_status} without standard rate-limit headers.",
+                        title_suffix="(Missing Rate-Limit Headers)",
+                    )
+                )
+
+        set_cookie = headers_lower.get("set-cookie", "")
+        if set_cookie and url.lower().startswith("https://"):
+            sc_l = set_cookie.lower()
+            if "httponly" not in sc_l or "secure" not in sc_l:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-API-004",
+                        location=loc,
+                        evidence=f"Set-Cookie header missing HttpOnly or Secure attribute: {set_cookie[:80]}",
+                        title_suffix="(Insecure Cookie Attributes)",
+                        severity_override=Severity.LOW,
+                    )
+                )
+
+        body_lower = (response_body or "").lower()
         if any(marker in body_lower for marker in ("traceback (most recent call last)", "stacktrace", "sqlstate[", "nsinternalinconsistencyexception")):
             findings.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-API-005",
-                    location=f"{method.upper()} {url}",
+                    location=loc,
                     evidence=f"Verbose stack trace / internal error returned (HTTP {response_status}).",
                     title_suffix="(Verbose Error Disclosure)",
                 )
             )
+
+        # Cloud / build metadata header & ARN disclosure (e.g., AWS CodeBuild, Server banners, HTML error pages on API routes)
+        cloud_hdrs = [
+            f"{hk}: {hv[:60]}"
+            for hk, hv in headers_lower.items()
+            if hk.startswith(CLOUD_DISCLOSURE_HEADER_PREFIXES)
+            or (hk == "server" and "/" in hv)
+            or AWS_ARN_RE.search(hv)
+        ]
+        arn_matches = AWS_ARN_RE.findall(response_body or "")
+        is_html_api_error = (
+            response_status >= 400
+            and "/api" in path_lower
+            and ("text/html" in headers_lower.get("content-type", "").lower() or "<html" in body_lower[:256])
+        )
+        if cloud_hdrs or arn_matches or is_html_api_error:
+            ev_parts: List[str] = []
+            if cloud_hdrs:
+                ev_parts.append(f"Infrastructure headers: {'; '.join(cloud_hdrs[:4])}")
+            if arn_matches:
+                ev_parts.append(f"AWS ARN disclosed: {arn_matches[0]}")
+            if is_html_api_error:
+                ev_parts.append(f"API endpoint returned HTML error page on HTTP {response_status}")
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-005",
+                    location=loc,
+                    evidence="; ".join(ev_parts),
+                    title_suffix="(Cloud / Infrastructure Metadata Disclosure)",
+                    severity_override=Severity.LOW,
+                )
+            )
+
+        # Sensitive credential/OTP fields returned inside API response body
+        sens_resp = self._find_sensitive_json_keys(response_body)
+        if sens_resp:
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-005",
+                    location=loc,
+                    evidence=f"API response JSON exposes sensitive key(s): {', '.join(sens_resp)}.",
+                    title_suffix="(Sensitive Credential / OTP in Response)",
+                    severity_override=Severity.HIGH if any(k in {"password", "passwd", "pwd", "secret", "privatekey", "secretkey"} for k in sens_resp) else Severity.MEDIUM,
+                )
+            )
+
+        # Plaintext credentials/OTP sent in HTTP request body over cleartext HTTP
+        if request_body and url.lower().startswith("http://"):
+            cred_keys = sorted({m.group(1).lower() for m in AUTH_PLAINTEXT_BODY_RE.finditer(request_body)})
+            if cred_keys:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-DAST-021",
+                        location=loc,
+                        evidence=f"Credentials/OTP field(s) ({', '.join(cred_keys)}) transmitted in cleartext HTTP request body.",
+                        title_suffix="(Plaintext Credential / OTP Over HTTP)",
+                        severity_override=Severity.HIGH,
+                    )
+                )
+
+        # Firebase X-Goog-Api-Key / Firebase Web Config exposure in traffic
+        goog_key = req_headers_lower.get("x-goog-api-key") or headers_lower.get("x-goog-api-key")
+        if goog_key or "firebaseinstallations.googleapis.com" in url.lower() or "identitytoolkit.googleapis.com" in url.lower():
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-005",
+                    location=loc,
+                    evidence=(
+                        f"Firebase/Google API traffic observed ({f'X-Goog-Api-Key={self._mask_token(goog_key)}' if goog_key else path}); "
+                        "verify Bundle ID restriction, App Check, and Firestore/RTDB security rules."
+                    ),
+                    title_suffix="(Firebase API Key / Config Exposure in Traffic)",
+                    severity_override=Severity.LOW,
+                )
+            )
+
+        # Record client routes actually sending App Attest / DeviceCheck headers
+        if any(h in req_headers_lower for h in ("x-apple-app-attest", "x-devicecheck-token", "x-app-assertion")):
+            self.observed_attestation_routes.add(path.lower())
+
+        # GraphQL introspection / schema exposure detection
+        if "graphql" in path_lower and ("__schema" in (response_body or "") or "__type" in (response_body or "")):
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-002",
+                    location=loc,
+                    evidence="GraphQL introspection schema metadata (`__schema` / `__type`) returned in HTTP response.",
+                    title_suffix="(GraphQL Introspection Enabled)",
+                    severity_override=Severity.MEDIUM,
+                )
+            )
+
+        # PII-to-third-party tracker egress mapping (DPDP / GDPR evidence)
+        host_l = (urlparse(url).hostname or "").lower()
+        tracker_domains = ("mixpanel.", "appsflyer.", "amplitude.", "segment.", "branch.io", "facebook.", "doubleclick.", "google-analytics.", "clevertap.", "moengage.")
+        if any(td in host_l for td in tracker_domains):
+            pii_markers = ("email", "phone", "mobile", "idfa", "advertising_id", "device_id", "udid", "pan", "aadhaar", "latitude", "longitude")
+            req_blob = f"{urlparse(url).query} {request_body or ''}".lower()
+            found_pii = sorted({pm for pm in pii_markers if re.search(rf"\b{pm}\b", req_blob)})
+            if found_pii:
+                self.pii_flow_map.append({"destination_host": host_l, "path": path, "pii_fields": found_pii})
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-PRIV-002",
+                        location=f"Tracker Egress -> {host_l}{path}",
+                        evidence=f"PII field(s) ({', '.join(found_pii)}) sent to third-party analytics/ad domain '{host_l}'.",
+                        title_suffix="(PII Shared With Tracker SDK)",
+                        severity_override=Severity.MEDIUM,
+                    )
+                )
+
+        # Response-to-request mass-assignment / privilege-echo candidate discovery
+        if response_body and response_status in (200, 201) and response_body.lstrip().startswith("{"):
+            try:
+                resp_obj = json.loads(response_body)
+                if isinstance(resp_obj, dict):
+                    echo_keys = sorted(k for k in resp_obj.keys() if str(k).lower() in MASS_ASSIGNMENT_KEYS)
+                    if echo_keys:
+                        self.candidate_test_templates.append(
+                            {
+                                "template_id": f"TPL-ECHO-MASS-ASSIGN-{len(self.candidate_test_templates)+1:03d}",
+                                "test_type": "mass_assignment_probe",
+                                "method": "PATCH",
+                                "path": path,
+                                "parameters": echo_keys,
+                                "expected_assertion": f"Attempt modifying echoed privileged field(s): {', '.join(echo_keys)}.",
+                                "requires_authorized_test_account": True,
+                            }
+                        )
+            except Exception:
+                pass
+
+        # Automatic JWT inspection across request headers/body and response headers/body
+        jwt_seen: Set[Tuple[str, str]] = set()
+        for src_label, blob in (
+            (f"{loc} [Request Headers]", "\n".join(f"{k}: {v}" for k, v in req_headers_lower.items())),
+            (f"{loc} [Request Body]", request_body or ""),
+            (f"{loc} [Response Headers]", "\n".join(f"{k}: {v}" for k, v in headers_lower.items())),
+            (f"{loc} [Response Body]", response_body or ""),
+        ):
+            findings.extend(self.extract_and_inspect_jwts(blob, location=src_label, seen_tokens=jwt_seen))
+
         return findings
 
     def inspect_oauth_url(self, auth_url: str, location: str = "OAuth Authorization Flow") -> List[Finding]:
@@ -350,9 +720,8 @@ class APIAnalyzer:
         """Fetches and inspects AASA Universal Links manifest when online mode is enabled."""
         if offline_mode:
             raise ToolUnavailableError("Online AASA validation skipped/blocked in offline mode.")
-        send_req = requester or self._default_requester
         url = f"https://{domain}/.well-known/apple-app-site-association"
-        status, _, body = send_req("GET", url, {})
+        status, _, body = self._send_audited_request("GET", url, {}, requester=requester, purpose="aasa_validation")
         if status >= 400 or not body.strip():
             return [
                 self.registry.build_finding(
@@ -365,23 +734,24 @@ class APIAnalyzer:
             ]
         return self.inspect_aasa_document(domain, body)
 
-    def ingest_burp_xml(self, burp_xml_path: Path) -> List[Finding]:
+    def ingest_burp_xml(
+        self,
+        burp_xml_path: Path,
+        app_pinned_domains: Optional[Set[str]] = None,
+    ) -> List[Finding]:
         """
         Parses a Burp Suite XML HTTP history export safely (blocking DTD/XXE) to
-        discover endpoints and audit HTTP/CORS/OAuth/error-disclosure weaknesses.
+        discover endpoints and audit HTTP/CORS/OAuth/JWT/cloud-header/SSL-pinning weaknesses.
         """
         xml_file = Path(burp_xml_path)
         raw_xml = xml_file.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"<!(?:DOCTYPE|ENTITY)", raw_xml, re.IGNORECASE):
-            raise AcquisitionError("Rejected XML file containing DOCTYPE/ENTITY declarations.")
-
-        try:
-            root = ET.fromstring(raw_xml)
-        except ET.ParseError as exc:
-            raise AcquisitionError(f"Invalid Burp XML export '{xml_file.name}': {exc}") from exc
+        root = self._parse_safe_xml(raw_xml, source_name=xml_file.name)
 
         findings: List[Finding] = []
         observed: List[Dict[str, Any]] = []
+        decrypted_https_hosts: Set[str] = set()
+        pinned_lower = {d.lower().lstrip(".") for d in (app_pinned_domains or set())}
+
         for item in root.findall(".//item"):
             url_str = (item.findtext("url") or "").strip()
             method = (item.findtext("method") or "GET").upper()
@@ -395,6 +765,9 @@ class APIAnalyzer:
             host = parsed.hostname or (item.findtext("host") or "")
             path = parsed.path or "/"
             scheme = (parsed.scheme or "https").lower()
+
+            if scheme == "https" and host and not any(host.lower().endswith(s) for s in APPLE_SYSTEM_HOST_SUFFIXES):
+                decrypted_https_hosts.add(host)
 
             if scheme == "http" and url_str:
                 findings.append(
@@ -440,7 +813,32 @@ class APIAnalyzer:
             resp_text = self._decode_burp_payload(resp_el)
             resp_headers, resp_body = self._split_http_headers_body(resp_text)
             findings.extend(
-                self.inspect_http_exchange(method, f"{scheme}://{host}{path}", status_code, resp_headers, resp_body)
+                self.inspect_http_exchange(
+                    method,
+                    f"{scheme}://{host}{path}",
+                    status_code,
+                    resp_headers,
+                    resp_body,
+                    request_headers=req_headers,
+                    request_body=req_body,
+                )
+            )
+
+        for https_host in sorted(decrypted_https_hosts):
+            hl = https_host.lower()
+            is_pinned_in_plist = any(hl == p or hl.endswith(f".{p}") for p in pinned_lower)
+            pin_note = (
+                "Domain is absent from Info.plist NSPinnedDomains."
+                if not is_pinned_in_plist
+                else "Domain appears in NSPinnedDomains, yet Burp Suite decrypted live HTTPS requests."
+            )
+            findings.append(
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-DAST-020",
+                    location=f"TLS Handshake -> https://{https_host}",
+                    evidence=f"Decrypted HTTPS traffic for '{https_host}' was captured in Burp Suite XML. {pin_note}",
+                    title_suffix="(Burp Proxy Decryption Succeeded)",
+                )
             )
 
         self.ingest_observed_endpoints(observed)
@@ -500,12 +898,7 @@ class APIAnalyzer:
                                 )
                             )
         else:
-            if re.search(r"<!(?:DOCTYPE|ENTITY)", raw, re.IGNORECASE):
-                raise AcquisitionError("Rejected ZAP XML file containing DOCTYPE/ENTITY declarations.")
-            try:
-                root = ET.fromstring(raw)
-            except ET.ParseError as exc:
-                raise AcquisitionError(f"Invalid ZAP XML file '{p.name}': {exc}") from exc
+            root = self._parse_safe_xml(raw, source_name=p.name)
 
             for item in root.findall(".//alertitem"):
                 alert_name = (item.findtext("alert") or item.findtext("name") or "ZAP Alert").strip()
@@ -534,6 +927,93 @@ class APIAnalyzer:
                                 severity_override=Severity.HIGH,
                             )
                         )
+
+        if observed:
+            self.ingest_observed_endpoints(observed)
+            self.traffic_summary = self.analyze_traffic_corpus(observed)
+        return findings
+
+    def ingest_har(
+        self,
+        har_path: Path,
+        app_pinned_domains: Optional[Set[str]] = None,
+    ) -> List[Finding]:
+        """Ingests an HTTP Archive (.har v1.2) capture from Proxyman, Charles, or browsers."""
+        har_data = json.loads(Path(har_path).read_text(encoding="utf-8", errors="ignore"))
+        entries = ((har_data.get("log") or {}).get("entries") or []) if isinstance(har_data, dict) else []
+        findings: List[Finding] = []
+        observed: List[Dict[str, Any]] = []
+        decrypted_https_hosts: Set[str] = set()
+        pinned_lower = {d.lower().lstrip(".") for d in (app_pinned_domains or set())}
+
+        for entry in entries:
+            req = entry.get("request") or {}
+            resp = entry.get("response") or {}
+            url_str = str(req.get("url") or "").strip()
+            method = str(req.get("method") or "GET").upper()
+            status_code = int(resp.get("status") or 200)
+            parsed = urlparse(url_str)
+            host = parsed.hostname or ""
+            path = parsed.path or "/"
+            scheme = (parsed.scheme or "https").lower()
+
+            if scheme == "https" and host and not any(host.lower().endswith(s) for s in APPLE_SYSTEM_HOST_SUFFIXES):
+                decrypted_https_hosts.add(host)
+            elif scheme == "http" and url_str:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-DAST-021",
+                        location=f"{scheme}://{host}{path}",
+                        evidence=f"Cleartext HTTP request recorded in HAR capture: {method} {url_str}",
+                        title_suffix="(Cleartext HTTP in HAR Capture)",
+                        severity_override=Severity.HIGH,
+                    )
+                )
+
+            req_hdrs = {str(h.get("name", "")): str(h.get("value", "")) for h in (req.get("headers") or []) if isinstance(h, dict)}
+            req_hdr_l = {k.lower(): v for k, v in req_hdrs.items()}
+            req_body = str(((req.get("postData") or {}).get("text")) or "")
+            resp_hdrs = {str(h.get("name", "")): str(h.get("value", "")) for h in (resp.get("headers") or []) if isinstance(h, dict)}
+            resp_body = str(((resp.get("content") or {}).get("text")) or "")
+            params = list(parse_qs(parsed.query).keys())
+            observed.append(
+                {
+                    "method": method,
+                    "host": host,
+                    "path": path,
+                    "scheme": scheme,
+                    "status_code": status_code,
+                    "auth_header_present": str("authorization" in req_hdr_l or "x-api-key" in req_hdr_l).lower(),
+                    "parameters": sorted(set(params)),
+                    "request_headers": list(req_hdrs.keys()),
+                    "cookies": req_hdr_l.get("cookie", ""),
+                }
+            )
+            findings.extend(self.inspect_oauth_url(url_str, location=f"HAR Capture -> {host}{path}"))
+            findings.extend(
+                self.inspect_http_exchange(
+                    method,
+                    url_str,
+                    status_code,
+                    resp_hdrs,
+                    resp_body,
+                    request_headers=req_hdrs,
+                    request_body=req_body,
+                )
+            )
+
+        for https_host in sorted(decrypted_https_hosts):
+            hl = https_host.lower()
+            is_pinned = any(hl == p or hl.endswith(f".{p}") for p in pinned_lower)
+            if is_pinned:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-DAST-020",
+                        location=f"TLS Handshake -> https://{https_host}",
+                        evidence=f"Pinned domain '{https_host}' was decrypted cleanly in HAR capture.",
+                        title_suffix="(HAR Proxy Decryption on Pinned Domain)",
+                    )
+                )
 
         if observed:
             self.ingest_observed_endpoints(observed)
@@ -591,12 +1071,23 @@ class APIAnalyzer:
                 "component_links": (app_components or {}).get(path, []),
             }
 
-        self.candidate_test_templates = self.generate_candidate_test_templates(list(deduped.values()))
+        legacy_versions = {
+            m.group(1).lower()
+            for ex in exchanges
+            for m in [re.match(r"^/(v\d+)/", str(ex.get("path", "")))]
+            if m
+        }
+        existing_echo = [
+            t for t in self.candidate_test_templates if str(t.get("template_id", "")).startswith("TPL-ECHO-")
+        ]
+        self.candidate_test_templates = self.generate_candidate_test_templates(list(deduped.values())) + existing_echo
         return {
             "raw_requests": len(exchanges),
             "unique_requests": len(deduped),
             "duplicates_removed": max(0, len(exchanges) - len(deduped)),
             "endpoint_groups": {k: sorted(set(v)) for k, v in groups.items()},
+            "api_versions_observed": sorted(legacy_versions),
+            "legacy_api_versions_detected": len(legacy_versions) > 1,
             "auth_flows": sorted(set(auth_flows)),
             "token_and_cookie_indicators": sorted(set(tokens_seen)),
             "candidate_test_templates_count": len(self.candidate_test_templates),
@@ -641,6 +1132,17 @@ class APIAnalyzer:
                 base_checks.append(("session_logout_replay", "GET", "Replay captured token after logout against protected endpoint."))
             if method in {"POST", "PUT", "PATCH"}:
                 base_checks.append(("mass_assignment_probe", method, "Submit restricted fields (e.g., role/is_admin) on authorized test payload."))
+            param_names_l = {str(p).lower() for p in item.get("parameters", [])}
+            if param_names_l.intersection(BUSINESS_LOGIC_TAMPER_KEYS) or any(
+                k in path.lower() for k in ("/cart", "/checkout", "/order", "/address", "/payment", "/upgrade", "/item")
+            ):
+                base_checks.append(
+                    (
+                        "business_logic_tampering",
+                        method,
+                        "Modify product_id, variant_id, quantity, price, or address_id in authorized payload to verify server-side pricing and ownership checks.",
+                    )
+                )
             base_checks.append(("http_method_audit", "OPTIONS", "Verify unexpected PUT/DELETE/TRACE verbs are rejected with 405."))
 
             for test_kind, test_method, assertion in base_checks:
@@ -656,7 +1158,7 @@ class APIAnalyzer:
                         "path": path,
                         "parameters": item.get("parameters", []),
                         "expected_assertion": assertion,
-                        "requires_authorized_test_account": test_kind in {"bola_idor_swap", "mass_assignment_probe", "session_logout_replay"},
+                        "requires_authorized_test_account": test_kind in {"bola_idor_swap", "mass_assignment_probe", "business_logic_tampering", "session_logout_replay"},
                     }
                 )
         return templates
@@ -758,24 +1260,25 @@ class APIAnalyzer:
         Tests object-level authorization (BOLA/IDOR) strictly using explicitly provided
         authorized test accounts and a controlled test_record_id.
         """
-        send_req = requester or self._default_requester
         resolved_path = re.sub(r"\{[^}]+\}", str(test_record_id), endpoint_template)
         full_url = f"{base_url.rstrip('/')}/{resolved_path.lstrip('/')}"
         findings: List[Finding] = []
 
-        owner_status, _, owner_body = send_req(method.upper(), full_url, owner_headers)
+        owner_status, _, owner_body = self._send_audited_request(method.upper(), full_url, owner_headers, requester=requester, purpose="bola_owner")
         if owner_status not in (200, 201):
             return findings
 
-        other_status, _, other_body = send_req(method.upper(), full_url, other_user_headers)
-        if other_status in (200, 201) and other_body.strip():
+        other_status, _, other_body = self._send_audited_request(method.upper(), full_url, other_user_headers, requester=requester, purpose="bola_other_user")
+        diff_res = self._compare_bola_bodies(owner_body, other_body)
+        if other_status in (200, 201) and diff_res["is_cross_account_exposure"]:
             findings.append(
                 self.registry.build_finding(
                     rule_id="TIR-IOS-API-003",
                     location=f"{method.upper()} {full_url}",
                     evidence=(
                         f"Cross-account access succeeded for controlled test record '{test_record_id}': "
-                        f"owner HTTP {owner_status}, secondary test account HTTP {other_status}."
+                        f"owner HTTP {owner_status}, secondary test account HTTP {other_status} "
+                        f"(similarity={diff_res['similarity']:.2f}, reason={diff_res['reason']})."
                     ),
                     title_suffix="(Confirmed BOLA / IDOR)",
                     severity_override=Severity.HIGH,
@@ -784,6 +1287,219 @@ class APIAnalyzer:
                 )
             )
         return findings
+
+    @staticmethod
+    def _compare_bola_bodies(owner_body: str, other_body: str) -> Dict[str, Any]:
+        """Quality Gate 1: Requires user-specific ownership identifier/PII match rather than generic/public similarity alone."""
+        a = (owner_body or "").strip()
+        b = (other_body or "").strip()
+        if not b:
+            return {"is_cross_account_exposure": False, "similarity": 0.0, "reason": "empty_response", "matched_keys": []}
+        low_b = b.lower()
+        if any(err in low_b for err in ('"unauthorized"', '"forbidden"', '"access denied"', '"permission denied"')):
+            return {"is_cross_account_exposure": False, "similarity": 0.0, "reason": "denial_message", "matched_keys": []}
+        if low_b in {'{"ok": true}', '{"ok":true}', "ok", "true"}:
+            return {"is_cross_account_exposure": False, "similarity": 0.0, "reason": "trivial_ack", "matched_keys": []}
+
+        ratio = SequenceMatcher(None, a[:2048], b[:2048]).ratio() if a else 0.0
+        shared_pii_keys: List[str] = []
+        try:
+            ja = json.loads(a) if a else {}
+            jb = json.loads(b)
+            if isinstance(ja, dict) and isinstance(jb, dict):
+                ownership_keys = {
+                    "id", "user", "user_id", "userid", "email", "phone", "mobile",
+                    "account", "account_id", "ssn", "pan", "balance", "name",
+                    "username", "owner", "customer_id", "order_id", "upi_id",
+                }
+                for k in ownership_keys:
+                    if k in ja and k in jb and ja[k] == jb[k] and ja[k] not in (None, "", []):
+                        shared_pii_keys.append(k)
+        except Exception:
+            pass
+
+        exposed = bool(shared_pii_keys)
+        reason = f"matched_user_identifiers={','.join(shared_pii_keys)}" if shared_pii_keys else f"no_user_identifier_match(similarity={ratio:.2f})"
+        return {"is_cross_account_exposure": exposed, "similarity": ratio, "reason": reason, "matched_keys": shared_pii_keys}
+
+    def run_bola_candidate_differ(
+        self,
+        base_url: str,
+        owner_headers: Dict[str, str],
+        other_user_headers: Dict[str, str],
+        candidate_urls: Optional[List[str]] = None,
+        accounts_verified_in_scope: bool = True,
+        requester: Optional[Callable[[str, str, Dict[str, str]], Tuple[int, Dict[str, str], str]]] = None,
+    ) -> Dict[str, Any]:
+        """Replays read-only GET requests across two tester-owned accounts with strict user-identifier diffing."""
+        if not accounts_verified_in_scope:
+            raise AcquisitionError("BOLA differ requires explicit confirmation that both test accounts belong to the tester/scope.")
+        urls_to_check: List[str] = list(candidate_urls or [])
+        if not urls_to_check:
+            for ep in self.endpoints:
+                if ep.method.upper() == "GET" and "{" not in ep.path:
+                    urls_to_check.append(f"{base_url.rstrip('/')}/{ep.path.lstrip('/')}")
+
+        findings: List[Finding] = []
+        candidates: List[Dict[str, Any]] = []
+        for url in urls_to_check[:50]:
+            try:
+                st_a, _, body_a = self._send_audited_request("GET", url, owner_headers, requester=requester, purpose="bola_diff_owner")
+                if st_a not in (200, 201) or not body_a.strip():
+                    continue
+                st_b, _, body_b = self._send_audited_request("GET", url, other_user_headers, requester=requester, purpose="bola_diff_secondary")
+            except AcquisitionError:
+                raise
+            except Exception:
+                continue
+            diff = self._compare_bola_bodies(body_a, body_b)
+            is_vuln = st_b in (200, 201) and diff["is_cross_account_exposure"]
+            candidates.append({"url": url, "account_a_status": st_a, "account_b_status": st_b, **diff, "flagged": is_vuln})
+            if is_vuln:
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-API-003",
+                        location=f"GET {url}",
+                        evidence=(
+                            f"Read-only cross-account replay returned matching user-specific identifiers "
+                            f"(Account A HTTP {st_a}, Account B HTTP {st_b}, {diff['reason']})."
+                        ),
+                        title_suffix="(Cross-Account BOLA / IDOR Replay)",
+                        severity_override=Severity.HIGH,
+                        validation_status="Confirmed",
+                        confidence="High",
+                    )
+                )
+        self.executed_active_tests.append("bola_candidate_differ")
+        return {"findings": findings, "candidates": candidates}
+
+    def run_app_attest_server_check(
+        self,
+        base_url: str,
+        endpoints: Optional[List[DiscoveredEndpoint]] = None,
+        client_attestation_routes: Optional[Set[str]] = None,
+        class_dump_surface: Optional[Dict[str, Any]] = None,
+        requester: Optional[Callable[[str, str, Dict[str, str]], Tuple[int, Dict[str, str], str]]] = None,
+    ) -> List[Finding]:
+        """Quality Gate 2: Only tests routes where client traffic or App Attest route telemetry shows assertions are expected."""
+        targets = endpoints if endpoints is not None else self.endpoints
+        expected_routes = {r.lower() for r in (client_attestation_routes or set())} | {r.lower() for r in self.observed_attestation_routes}
+        has_client_attest_evidence = bool(expected_routes) or bool(
+            class_dump_surface and "attest" in json.dumps(class_dump_surface).lower()
+        )
+        if not has_client_attest_evidence:
+            return []
+
+        findings: List[Finding] = []
+        for ep in targets:
+            if "{" in ep.path:
+                continue
+            ep_l = ep.path.lower()
+            if expected_routes:
+                if not any(ep_l == r or ep_l.endswith(r) for r in expected_routes):
+                    continue
+            elif not any(tok in ep_l for tok in ("attest", "devicecheck")):
+                continue
+            full_url = f"{base_url.rstrip('/')}/{ep.path.lstrip('/')}"
+            try:
+                status, _, body = self._send_audited_request(
+                    ep.method.upper(),
+                    full_url,
+                    {"X-Apple-App-Attest": "invalid_assertion_probe", "X-DeviceCheck-Token": "invalid_dc_probe"},
+                    requester=requester,
+                    purpose="app_attest_server_validation",
+                )
+            except AcquisitionError:
+                raise
+            except Exception:
+                continue
+            if status in (200, 201, 204) and not any(k in (body or "").lower() for k in ("attest", "devicecheck", "assertion", "integrity")):
+                findings.append(
+                    self.registry.build_finding(
+                        rule_id="TIR-IOS-API-001",
+                        location=f"{ep.method.upper()} {full_url}",
+                        evidence=(
+                            f"Client-attested route accepted HTTP {status} when supplied invalid "
+                            "X-Apple-App-Attest / X-DeviceCheck-Token assertion headers."
+                        ),
+                        title_suffix="(Backend Missing App Attest / DeviceCheck Verification)",
+                        severity_override=Severity.HIGH,
+                        validation_status="Confirmed",
+                        confidence="High",
+                    )
+                )
+        self.executed_active_tests.append("app_attest_server_validation")
+        return findings
+
+    def run_device_binding_server_check(
+        self,
+        base_url: str,
+        endpoint_path: str,
+        valid_headers: Dict[str, str],
+        requester: Optional[Callable[[str, str, Dict[str, str]], Tuple[int, Dict[str, str], str]]] = None,
+    ) -> List[Finding]:
+        """BFSI Check: Verifies whether UPI/banking APIs reject requests with altered or stripped Device/SIM binding headers."""
+        full_url = f"{base_url.rstrip('/')}/{endpoint_path.lstrip('/')}"
+        mutated = {k: v for k, v in valid_headers.items() if k.lower() not in {"x-device-id", "x-device-fingerprint", "x-sim-id", "x-sim-serial"}}
+        mutated["X-Device-Id"] = "TIRIOS_UNREGISTERED_DEVICE_000"
+        status, _, _ = self._send_audited_request("GET", full_url, mutated, requester=requester, purpose="bfsi_device_binding")
+        self.executed_active_tests.append("bfsi_device_binding_check")
+        if status in (200, 201, 204):
+            return [
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-001",
+                    location=f"GET {full_url}",
+                    evidence=f"Endpoint returned HTTP {status} when X-Device-Id / SIM binding header was altered to an unregistered device ID.",
+                    title_suffix="(Missing Server-Side Device / SIM Binding)",
+                    severity_override=Severity.HIGH,
+                    validation_status="Confirmed",
+                    confidence="High",
+                )
+            ]
+        return []
+
+    def run_tls_posture_probe(
+        self,
+        hosts: List[str],
+        offline_mode: bool = True,
+        probe_fn: Optional[Callable[[str, int], Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Online read-only TLS posture probe recording negotiated TLS version & cipher per extracted host."""
+        if offline_mode:
+            raise ToolUnavailableError("Online TLS posture probe blocked in offline mode.")
+        results: List[Dict[str, Any]] = []
+        findings: List[Finding] = []
+        for raw_host in hosts[:30]:
+            host = raw_host.split(":")[0].strip()
+            if not host or (self.allowed_scope_hosts and host.lower() not in self.allowed_scope_hosts):
+                continue
+            try:
+                if probe_fn is not None:
+                    tls_ver, cipher_name = probe_fn(host, 443)
+                else:
+                    ctx = ssl.create_default_context()
+                    with socket.create_connection((host, 443), timeout=4) as sock:
+                        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                            tls_ver = ssock.version() or "Unknown"
+                            c = ssock.cipher()
+                            cipher_name = c[0] if c else "Unknown"
+                self.active_request_log.append(
+                    {"timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "method": "TLS", "url": f"https://{host}:443", "status": 200, "purpose": f"tls_posture({tls_ver})"}
+                )
+                results.append({"host": host, "tls_version": tls_ver, "cipher": cipher_name})
+                if tls_ver in {"TLSv1", "TLSv1.0", "TLSv1.1"} or any(w in cipher_name.upper() for w in ("RC4", "3DES", "NULL")):
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-API-002",
+                            location=f"https://{host}:443",
+                            evidence=f"Host negotiated deprecated TLS configuration: version={tls_ver}, cipher={cipher_name}.",
+                            title_suffix=f"(Weak Server TLS: {tls_ver})",
+                            severity_override=Severity.HIGH,
+                        )
+                    )
+            except Exception as exc:
+                results.append({"host": host, "error": str(exc)})
+        return {"hosts_probed": results, "findings": findings}
 
     def run_authorized_checks(
         self,

@@ -18,6 +18,13 @@ class IPAExtractionError(Exception):
     """Raised when an IPA archive is malformed or missing core bundle artifacts."""
 
 
+def safe_plist_loads(raw: bytes, source_name: str = "plist") -> Any:
+    """Parses binary or XML plist bytes while rejecting <!ENTITY XXE/billion-laughs declarations."""
+    if not raw.startswith(b"bplist") and b"<!entity" in raw.lower():
+        raise IPAExtractionError(f"Refusing XML {source_name} containing <!ENTITY declarations (XXE risk).")
+    return plistlib.loads(raw)
+
+
 class IPAWorkspace:
     def __init__(self, ipa_path: Path):
         self.ipa_path = Path(ipa_path).resolve()
@@ -74,7 +81,7 @@ class IPAWorkspace:
             raise IPAExtractionError("Invalid .app bundle: Missing Info.plist.")
 
         with open(self.info_plist_path, "rb") as f:
-            self.info_plist = plistlib.load(f)
+            self.info_plist = safe_plist_loads(f.read(), "Info.plist")
 
         executable_name = self.info_plist.get("CFBundleExecutable")
         if not executable_name or not isinstance(executable_name, str):

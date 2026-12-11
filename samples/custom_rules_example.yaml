@@ -1,0 +1,25 @@
+license: Apache-2.0
+pack_name: tirios-custom-ios-examples
+rules:
+  - rule_id: TEAM-IOS-WEBVIEW-001
+    title: Custom Insecure WebView Cookie Sync
+    severity: Medium
+    masvs_category: MASVS-PLATFORM-2
+    mastg_test_id: MASTG-TEST-0077
+    maswe_id: MASWE-0035
+    cwe: CWE-749
+    pattern: "WKWebsiteDataStore\\.default\\(\\)"
+    remediation: Use WKWebsiteDataStore.nonPersistent() for sensitive authentication or payment WebViews.
+    vulnerable_sample: "let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = WKWebsiteDataStore.default()"
+    safe_sample: "let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = WKWebsiteDataStore.nonPersistent()"
+  - rule_id: TEAM-IOS-OTP-001
+    title: Hardcoded Test OTP Bypass Code in Client Source
+    severity: High
+    masvs_category: MASVS-AUTH-1
+    mastg_test_id: MASTG-TEST-0064
+    maswe_id: MASWE-0004
+    cwe: CWE-798
+    pattern: "otpCode\\s*==\\s*[\"'](?:0000|1234|123456)[\"']"
+    remediation: Validate OTPs exclusively server-side with rate limiting and remove hardcoded test codes.
+    vulnerable_sample: 'if otpCode == "123456" { grantSession() }'
+    safe_sample: "verifyOtpRemotely(code: otpCode, sessionId: txId)"

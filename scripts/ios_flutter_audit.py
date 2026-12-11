@@ -47,6 +47,12 @@ def audit_flutter_ipa(ipa_path: Path) -> Dict[str, Any]:
 
         dart_paths = sorted(set(DART_PKG_RE.findall(dart_strings)))
         obfuscated = bool(is_flutter and dart_app_bin.is_file() and len(dart_paths) == 0)
+        flutter_fw_strings = "\n".join(scanner.extract_macho_strings(binary_path=flutter_fw)) if flutter_fw.is_file() else ""
+        pinning_indicators = [
+            tok
+            for tok in ("SecurityContext", "badCertificateCallback", "X509Certificate", "ssl_crypto_x509_session_verify_cert_chain")
+            if tok in dart_strings or tok in flutter_fw_strings or tok in runner_strings
+        ]
 
         urls: Set[str] = set(URL_RE.findall(dart_strings)) | set(URL_RE.findall(runner_strings))
         secret_hits: List[Dict[str, str]] = []
@@ -114,6 +120,12 @@ def audit_flutter_ipa(ipa_path: Path) -> Dict[str, Any]:
             "flutter_config_assets": asset_configs[:50],
             "extracted_urls": sorted(urls)[:100],
             "secret_indicators": secret_hits,
+            "dart_tls_pinning_indicators": pinning_indicators,
+            "flutter_proxy_pinning_quirk": (
+                "Flutter dart:io HttpClient ignores iOS system HTTP proxy/CA settings by default; verify custom SecurityContext pinning & hook BoringSSL SSL_CTX_set_custom_verify."
+                if is_flutter
+                else ""
+            ),
             "recommendations": [
                 "Build release IPAs with `flutter build ipa --obfuscate --split-debug-info=build/symbols`." if not obfuscated and is_flutter else "Dart symbol paths were not detected in App.framework/App.",
                 "Audit BoringSSL TLS pinning inside Flutter.framework independently from iOS ATS/NSURLSession.",

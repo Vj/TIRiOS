@@ -60,7 +60,19 @@
   <p>No Critical or High severity vulnerabilities were identified.</p>
   {% endif %}
 
-  <h2>4. Key Correlated Observations &amp; Recommended Actions</h2>
+  {% if remediation_roadmap %}
+  <h2>4. Prioritized Remediation Roadmap</h2>
+  <table>
+    <thead><tr><th>Priority</th><th>Action Item</th><th>Related Finding(s)</th><th>Business &amp; Security Rationale</th></tr></thead>
+    <tbody>
+      {% for row in remediation_roadmap %}
+      <tr><td><strong>{{ row.priority }}</strong></td><td>{{ row.action_item }}</td><td><code>{{ row.related_findings }}</code></td><td>{{ row.rationale }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2>5. Key Correlated Observations &amp; Next Steps</h2>
   {% if assistant_analysis.correlated_attack_paths %}
   <ul>
     {% for ap in assistant_analysis.correlated_attack_paths %}
@@ -77,5 +89,8 @@
   {% else %}
   <p>Review detailed technical findings and remediate High/Critical items prior to production release.</p>
   {% endif %}
+  <p style="font-size: 8.5pt; color: #475569; margin-top: 16px;">
+    <strong>Scope &amp; Disclaimer:</strong> Results reflect the tested build and profile scope at the time of engagement. Schedule formal remediation verification (<code>tirios retest</code>) after patches are applied.
+  </p>
 </body>
 </html>

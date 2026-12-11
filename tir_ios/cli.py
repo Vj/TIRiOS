@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any, Dict, List, Optional
 import click
 
 from tir_ios import __version__
@@ -388,9 +389,12 @@ def app_inspect_cmd(
 @click.option("--api-base-url", "api_base_url", default=None, help="Authorized API base URL for active endpoint checks when --online is set.")
 @click.option("--proxy-findings", "proxy_findings", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional proxy_findings.json exported by ProxyTrafficAuditor.")
 @click.option("--burp-xml", "burp_xml", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional Burp Suite XML HTTP history export.")
+@click.option("--har", "har_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional HTTP Archive (.har v1.2) capture from Proxyman or Charles.")
 @click.option("--zap-report", "zap_report", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional OWASP ZAP JSON/XML scan report.")
 @click.option("--test-accounts", "test_accounts", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional authorized multi-role test-accounts JSON configuration.")
 @click.option("--suppressions", "suppressions_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional false-positive suppression allowlist JSON.")
+@click.option("--custom-rules", "custom_rules_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional team-specific YAML or JSON custom rule pack.")
+@click.option("--enable-semgrep", is_flag=True, help="Run Semgrep on --source when semgrep CLI is installed.")
 @click.option("--resume", "resume_checkpoint", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Resume assessment from a saved checkpoint JSON.")
 @click.option("--config", "config_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional AssessmentConfig JSON file.")
 @click.option("--bundle-id", default=None, help="Manual bundle ID if no IPA/bundle is provided.")
@@ -404,6 +408,9 @@ def app_inspect_cmd(
 @click.option("--baseline", "baseline_json", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Optional baseline JSON report for posture comparison.")
 @click.option("--offline/--online", "offline_mode", default=True, show_default=True, help="Operate offline without external API/AASA network checks.")
 @click.option("--target-domains", default="", help="Comma-separated authorized target domains for AASA verification when --online.")
+@click.option("--scope-hosts", "scope_hosts", default="", help="Comma-separated authorized hostnames permitted for live active checks.")
+@click.option("--active-authorized", "active_authorized", is_flag=True, help="Explicitly confirm authorization before executing live read-only API/BOLA/Attest/TLS checks.")
+@click.option("--no-ipa-cache", "no_ipa_cache", is_flag=True, help="Disable SHA-256 static IPA bundle result caching.")
 @click.option("--html/--no-html", default=True, show_default=True, help="Generate HTML report.")
 @click.option("--pdf", is_flag=True, help="Generate PDF report (requires WeasyPrint native libs).")
 @click.option("--csv", "csv_out", is_flag=True, help="Generate CSV vulnerability register.")
@@ -417,6 +424,7 @@ def app_inspect_cmd(
     help="Exit non-zero (code 2) if consolidated findings meet or exceed this severity threshold.",
 )
 @click.option("--sbom", "sbom_fmt", type=click.Choice(["none", "cyclonedx", "spdx"]), default="cyclonedx", show_default=True)
+@click.option("--export-web-targets", "export_web_targets", is_flag=True, help="Export extracted API/Firebase/cloud hosts JSON for web VAPT / TIRtcp.")
 @click.option("--evidence-zip", is_flag=True, help="Package collected evidence into a ZIP archive.")
 @click.option("--evidence-appendix", is_flag=True, help="Generate standalone HTML/PDF Evidence Appendix report.")
 @click.option("--exec-report", is_flag=True, help="Generate standalone Executive Summary HTML/PDF report.")
@@ -433,9 +441,12 @@ def assess_cmd(
     api_base_url: str | None,
     proxy_findings: Path | None,
     burp_xml: Path | None,
+    har_path: Path | None,
     zap_report: Path | None,
     test_accounts: Path | None,
     suppressions_path: Path | None,
+    custom_rules_path: Path | None,
+    enable_semgrep: bool,
     resume_checkpoint: Path | None,
     config_path: Path | None,
     bundle_id: str | None,
@@ -449,12 +460,16 @@ def assess_cmd(
     baseline_json: Path | None,
     offline_mode: bool,
     target_domains: str,
+    scope_hosts: str,
+    active_authorized: bool,
+    no_ipa_cache: bool,
     html: bool,
     pdf: bool,
     csv_out: bool,
     sarif_out: bool,
     fail_on: str,
     sbom_fmt: str,
+    export_web_targets: bool,
     evidence_zip: bool,
     evidence_appendix: bool,
     exec_report: bool,
@@ -471,6 +486,7 @@ def assess_cmd(
 
         custom_mods = [m.strip() for m in modules.split(",") if m.strip()] if modules else []
         domains_list = [d.strip() for d in target_domains.split(",") if d.strip()] if target_domains else []
+        scope_hosts_list = [h.strip() for h in scope_hosts.split(",") if h.strip()] if scope_hosts else []
         if config_path is not None:
             cfg = AssessmentConfig.from_json_file(config_path)
             cfg.engagement_id = engagement_id or cfg.engagement_id
@@ -485,6 +501,16 @@ def assess_cmd(
                 cfg.offline_mode = False
             if domains_list:
                 cfg.target_domains = domains_list
+            if scope_hosts_list:
+                cfg.authorized_scope_hosts = scope_hosts_list
+            if active_authorized:
+                cfg.active_testing_authorized = True
+            if no_ipa_cache:
+                cfg.enable_ipa_cache = False
+            if custom_rules_path is not None:
+                cfg.custom_rules_path = custom_rules_path
+            if enable_semgrep:
+                cfg.enable_semgrep = True
         else:
             cfg = AssessmentConfig(
                 engagement_id=engagement_id,
@@ -496,6 +522,11 @@ def assess_cmd(
                 custom_modules=custom_mods,
                 offline_mode=offline_mode,
                 target_domains=domains_list,
+                authorized_scope_hosts=scope_hosts_list,
+                active_testing_authorized=active_authorized,
+                enable_ipa_cache=not no_ipa_cache,
+                custom_rules_path=custom_rules_path,
+                enable_semgrep=enable_semgrep,
             )
 
         prev_report = None
@@ -519,6 +550,7 @@ def assess_cmd(
             api_spec_path=api_spec,
             proxy_findings_path=proxy_findings,
             burp_xml_path=burp_xml,
+            har_path=har_path,
             zap_report_path=zap_report,
             test_accounts_path=test_accounts,
             installed_bundle_id=installed_bundle_id,
@@ -553,6 +585,10 @@ def assess_cmd(
         if sbom_fmt != "none":
             sbom_path = ReportExporter.export_sbom(report, output_dir / f"{engagement_id}_sbom_{sbom_fmt}.json", fmt=sbom_fmt)
             click.echo(f"[+] SBOM ({sbom_fmt}): {sbom_path}")
+        if export_web_targets:
+            targets_path = output_dir / f"{engagement_id}_web_targets.json"
+            targets_path.write_text(json.dumps(report.attack_surface.get("web_scanner_targets", {}), indent=2), encoding="utf-8")
+            click.echo(f"[+] Web/API target manifest: {targets_path}")
         if evidence_zip:
             from tir_ios.evidence.evidence_manager import EvidenceManager
 
@@ -837,15 +873,165 @@ def advisories_update_cmd(source: str, target: Path | None, online: bool) -> Non
         sys.exit(1)
 
 
+def _clean_path_input(raw: str) -> str:
+    val = (raw or "").strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        return val[1:-1].strip()
+    return val
+
+
+def _parse_audit_selection(raw: str, total: int = 7) -> List[int]:
+    cleaned = (raw or "all").strip().lower()
+    if not cleaned or cleaned == "all":
+        return list(range(1, total + 1))
+    if cleaned in {"s", "skip", "none"}:
+        return []
+    if cleaned.startswith("all"):
+        excluded = {int(tok) for tok in re.findall(r"-(\d+)", cleaned)}
+        return [i for i in range(1, total + 1) if i not in excluded]
+    selected: List[int] = []
+    for part in cleaned.split(","):
+        p = part.strip()
+        if p.isdigit() and 1 <= int(p) <= total and int(p) not in selected:
+            selected.append(int(p))
+    return selected
+
+
+def _prompt_valid_ipa(label: str, optional: bool = False) -> Optional[Path]:
+    while True:
+        raw = _clean_path_input(click.prompt(label, default="", show_default=False))
+        if not raw:
+            if optional:
+                return None
+            click.echo("[!] Target .ipa path is required.", err=True)
+            continue
+        if optional and raw.lower() in {"s", "skip"}:
+            return None
+        p = Path(raw).expanduser()
+        if p.is_file() and p.suffix.lower() == ".ipa":
+            return p
+        click.echo(f"[!] Invalid .ipa path: {p}", err=True)
+
+
+def _run_interactive_script_suite() -> None:
+    """Guided step-by-step runner across all 7 modular audit scripts."""
+    from datetime import datetime, timezone
+
+    click.echo("\n=== iOS Security Audit Suite (Modular 7-Script Runner) ===")
+    target_ipa = _prompt_valid_ipa("[?] Enter Target IPA path")
+    assert target_ipa is not None
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    default_out = Path("audit_results") / f"{target_ipa.stem}_{ts}"
+    out_raw = _clean_path_input(click.prompt(f"[?] Output directory [{default_out}]", default=str(default_out), show_default=False))
+    out_dir = Path(out_raw or default_out).expanduser()
+
+    menu = [
+        (1, "Flutter / Dart AOT Audit"),
+        (2, "React Native / Hermes / Cordova Audit"),
+        (3, "Firebase Configuration Audit"),
+        (4, "Offline Sandbox & Keychain Audit"),
+        (5, "iOS 17+ PrivacyInfo.xcprivacy Manifest Audit"),
+        (6, "Entitlements & Framework Diff (v1 vs v2)"),
+        (7, "URL, Cloud Endpoint & DB Recon Extractor"),
+    ]
+    click.echo("\nSelect tests to run (comma-separated, 'all', 'all -6,7', or 's' to skip):")
+    for idx, title in menu:
+        click.echo(f"  [{idx}] {title}")
+
+    selected = _parse_audit_selection(click.prompt("[?] Selection [all]", default="all", show_default=False), total=7)
+    if not selected:
+        click.echo("[*] No tests selected. Exiting.")
+        return
+
+    sandbox_dir: Optional[Path] = None
+    keychain_json: Optional[Path] = None
+    base_ipa: Optional[Path] = None
+
+    if 4 in selected:
+        sb_raw = _clean_path_input(click.prompt("[?] [Test 4] Pulled Sandbox Container dir (or 's' to skip)", default="s", show_default=False))
+        if sb_raw and sb_raw.lower() not in {"s", "skip"}:
+            sb_candidate = Path(sb_raw).expanduser()
+            if sb_candidate.is_dir():
+                sandbox_dir = sb_candidate
+                kc_raw = _clean_path_input(click.prompt("[?] [Test 4] Optional keychain.json path (Enter to skip)", default="", show_default=False))
+                if kc_raw and Path(kc_raw).expanduser().is_file():
+                    keychain_json = Path(kc_raw).expanduser()
+            else:
+                click.echo(f"[!] Directory not found ({sb_candidate}); Test 4 will be skipped.", err=True)
+
+    if 6 in selected:
+        base_ipa = _prompt_valid_ipa("[?] [Test 6] Baseline/previous IPA path (or 's' to skip)", optional=True)
+
+    skipped = [idx for idx, _ in menu if idx not in selected]
+    click.echo("\n--- Summary ---")
+    click.echo(f"  Target IPA : {target_ipa}")
+    if base_ipa:
+        click.echo(f"  Base IPA   : {base_ipa}")
+    if sandbox_dir:
+        click.echo(f"  Sandbox    : {sandbox_dir}")
+    click.echo(f"  Output Dir : {out_dir}")
+    click.echo(f"  Running    : Tests {', '.join(map(str, selected))} (Skipped: {skipped or 'None'})")
+
+    if not click.confirm("[?] Proceed?", default=True):
+        click.echo("[*] Cancelled.")
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results_summary: Dict[str, Any] = {"target_ipa": str(target_ipa), "modules": {}}
+
+    from scripts.ios_flutter_audit import audit_flutter_ipa
+    from scripts.ios_rn_bundle_audit import audit_rn_bundle_ipa
+    from scripts.ios_firebase_config_audit import audit_firebase_config_ipa
+    from scripts.ios_sandbox_offline_audit import audit_offline_sandbox
+    from scripts.ios_privacy_manifest_audit import audit_ipa_privacy_coverage
+    from scripts.ios_entitlements_diff import compare_ipa_builds
+    from scripts.ios_recon_extractor import extract_recon
+
+    runners = {
+        1: ("flutter_audit.json", lambda: audit_flutter_ipa(target_ipa)),
+        2: ("rn_bundle_audit.json", lambda: audit_rn_bundle_ipa(target_ipa)),
+        3: ("firebase_audit.json", lambda: audit_firebase_config_ipa(target_ipa)),
+        4: ("sandbox_offline_audit.json", lambda: audit_offline_sandbox(sandbox_dir, keychain_json) if sandbox_dir else {"skipped": "No sandbox container directory provided"}),
+        5: ("privacy_manifest_audit.json", lambda: audit_ipa_privacy_coverage(target_ipa)),
+        6: ("entitlements_diff.json", lambda: compare_ipa_builds(base_ipa, target_ipa) if base_ipa else {"skipped": "No baseline IPA provided"}),
+        7: ("recon_extract.json", lambda: extract_recon(target_ipa)),
+    }
+
+    for idx in selected:
+        fname, fn = runners[idx]
+        try:
+            res = fn()
+            dest = out_dir / fname
+            dest.write_text(json.dumps(res, indent=2), encoding="utf-8")
+            results_summary["modules"][fname] = {"status": "ok", "output": str(dest)}
+            click.echo(f"[+] [Test {idx}] -> {dest}")
+        except Exception as exc:
+            results_summary["modules"][fname] = {"status": "error", "error": str(exc)}
+            click.echo(f"[!] [Test {idx}] failed safely: {exc}", err=True)
+
+    summary_file = out_dir / "audit_suite_summary.json"
+    summary_file.write_text(json.dumps(results_summary, indent=2), encoding="utf-8")
+    click.echo(f"\n[+] Audit suite finished. Summary: {summary_file}")
+
+
 @cli.command("interactive")
 def interactive_cmd() -> None:
-    """Guided interactive assessment wizard for security assessment operators."""
-    click.echo("=== TIRiOS v1.0.0 Interactive Assessment Wizard ===")
+    """Guided interactive assessment wizard or modular 7-script IPA Audit Suite."""
+    click.echo("=== TIRiOS v1.0.0 Interactive Runner ===")
+    mode = click.prompt(
+        "Select workflow mode: [1] Full Platform Assessment (`assess`)  [2] Guided 7-Script IPA Suite",
+        type=click.Choice(["1", "2"]),
+        default="1",
+    )
+    if mode == "2":
+        _run_interactive_script_suite()
+        return
+
     engagement_id = _validate_engagement_id(click.prompt("Engagement ID", default="ENG-IOS-001"))
     client_name = click.prompt("Client Name", default="Internal Security Assessment")
-    ipa_input = click.prompt("Path to .ipa file (leave blank if inspecting source/manual)", default="")
-    src_input = click.prompt("Path to Swift/Obj-C source directory (optional)", default="")
-    spec_input = click.prompt("Path to OpenAPI spec JSON/YAML (optional)", default="")
+    ipa_input = _clean_path_input(click.prompt("Path to .ipa file (leave blank if inspecting source/manual)", default=""))
+    src_input = _clean_path_input(click.prompt("Path to Swift/Obj-C source directory (optional)", default=""))
+    spec_input = _clean_path_input(click.prompt("Path to OpenAPI spec JSON/YAML (optional)", default=""))
     profile = click.prompt(
         "Assessment Profile",
         type=click.Choice(["quick", "standard", "comprehensive", "jailbroken", "non-jailbroken", "api-focused", "privacy-focused", "retest"]),

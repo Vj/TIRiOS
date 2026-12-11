@@ -1,5 +1,7 @@
 """Application Lifecycle, Logout & Session Invalidation Auditor (M09 / P01 / P11)."""
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -114,3 +116,39 @@ class SessionLifecycleAuditor:
                 )
             )
         return findings
+
+    def verify_token_lifecycle(
+        self,
+        mutation_url: str,
+        protected_url: str,
+        old_auth_headers: Dict[str, str],
+        scenario: str = "refresh_rotation",
+        method: str = "POST",
+        requester: Optional[Callable[[str, str, Dict[str, str]], Tuple[int, Dict[str, str], str]]] = None,
+    ) -> List[Finding]:
+        """Tests whether access tokens remain valid server-side after refresh-token rotation or password reset."""
+        from tir_ios.modules.api.api_analyzer import APIAnalyzer
+
+        send_req = requester or APIAnalyzer._default_requester
+        mut_status, _, _ = send_req(method.upper(), mutation_url, old_auth_headers)
+        if mut_status not in (200, 201, 204):
+            return []
+
+        replay_status, _, replay_body = send_req("GET", protected_url, old_auth_headers)
+        if replay_status in (200, 201) and replay_body.strip():
+            label = "Password Change" if "password" in scenario.lower() else "Refresh-Token Rotation"
+            return [
+                self.registry.build_finding(
+                    rule_id="TIR-IOS-API-001",
+                    location=f"GET {protected_url}",
+                    evidence=(
+                        f"Prior access token remained accepted (HTTP {replay_status}) after {label} "
+                        f"succeeded (HTTP {mut_status}) at {mutation_url}."
+                    ),
+                    title_suffix=f"(Token Not Invalidated After {label})",
+                    severity_override=Severity.HIGH,
+                    validation_status="Confirmed",
+                    confidence="High",
+                )
+            ]
+        return []

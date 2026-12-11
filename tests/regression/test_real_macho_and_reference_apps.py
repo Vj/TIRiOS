@@ -7,8 +7,10 @@ import zipfile
 
 from tests.fixtures.macho_builder import write_real_macho_arm64
 from tests.fixtures.reference_apps import (
+    build_multistack_corpus,
     build_secure_reference_target,
     build_vulnerable_reference_target,
+    evaluate_benchmark_precision_recall,
 )
 from tir_ios.cli import cli
 from tir_ios.core.configuration import AssessmentConfig
@@ -264,4 +266,58 @@ def test_gap_03_storage_engine_gap_04_api_role_matrix_and_gap_05_zap_templates(t
     spec_diff = api.compare_api_specs(s1, s2)
     assert "GET /orders" in spec_diff["auth_requirement_regressions"]
     assert "GET /v2/metrics" in spec_diff["added_endpoints"]
+
+
+def test_benchmark_precision_recall_and_multistack_corpus(tmp_path: Path):
+    vuln = build_vulnerable_reference_target(tmp_path / "bench_vuln")
+    cfg = AssessmentConfig(
+        engagement_id="ENG-BENCH-1",
+        profile="comprehensive",
+        workspace_dir=tmp_path / "bench_out",
+        db_path=tmp_path / "bench_out" / "tirios.db",
+        evidence_dir=tmp_path / "bench_out" / "ev",
+    )
+    report = AssessmentOrchestrator(cfg).run_assessment(
+        ipa_path=vuln["ipa"],
+        source_dir=vuln["source"],
+        api_spec_path=vuln["api_spec"],
+    )
+    expected = {
+        "TIR-IOS-SAST-001",
+        "TIR-IOS-SAST-002",
+        "TIR-IOS-SAST-003",
+        "TIR-IOS-SAST-004",
+        "TIR-IOS-SAST-005",
+        "TIR-IOS-SAST-006",
+        "TIR-IOS-SAST-010",
+        "TIR-IOS-SAST-013",
+        "TIR-IOS-SAST-014",
+        "TIR-IOS-SAST-020",
+        "TIR-IOS-SAST-030",
+        "TIR-IOS-SAST-033",
+        "TIR-IOS-SAST-034",
+        "TIR-IOS-SAST-035",
+        "TIR-IOS-PRIV-001",
+        "TIR-IOS-PRIV-002",
+        "TIR-IOS-SC-001",
+        "TIR-IOS-API-001",
+        "TIR-IOS-API-002",
+        "TIR-IOS-API-003",
+    }
+    metrics = evaluate_benchmark_precision_recall(expected, report.findings)
+    assert metrics["recall"] == 1.0, f"Benchmark missed expected rules: {metrics}"
+    assert metrics["precision"] >= 0.85, f"Benchmark unexpected rules: {metrics}"
+
+    corpus = build_multistack_corpus(tmp_path / "corpus")
+    assert set(corpus.keys()) == {"SwiftOnlyApp", "ObjCLegacyApp", "RNHermesApp", "FlutterFintechApp", "EnterpriseExtApp"}
+    for name, ipa_p in corpus.items():
+        c_cfg = AssessmentConfig(
+            engagement_id=f"ENG-{name}",
+            profile="quick",
+            workspace_dir=tmp_path / f"out_{name}",
+            db_path=tmp_path / f"out_{name}" / "tirios.db",
+            evidence_dir=tmp_path / f"out_{name}" / "ev",
+        )
+        rep = AssessmentOrchestrator(c_cfg).run_assessment(ipa_path=ipa_p)
+        assert rep.app_name == name
 

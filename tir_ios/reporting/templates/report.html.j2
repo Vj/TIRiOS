@@ -269,8 +269,16 @@
     {% endif %}
     <tr>
       <td class="label">Generated At (UTC)</td>
-      <td colspan="3">{{ generated_at }}</td>
+      <td>{{ generated_at }}</td>
+      <td class="label">Rule Pack / Standards</td>
+      <td>MASVS v2.0, MASWE v1.0, CVSS v4.0 (45 rules)</td>
     </tr>
+    {% if assessment_summary and assessment_summary.device_context %}
+    <tr>
+      <td class="label">Dynamic Device / iOS</td>
+      <td colspan="3">{{ assessment_summary.device_context.product_type or "iOS Device" }} — iOS {{ assessment_summary.device_context.ios_version or "Unknown" }} ({{ assessment_summary.device_context.jailbreak_status or "Unknown" }})</td>
+    </tr>
+    {% endif %}
   </table>
 
   <h2>2. Executive Risk Summary</h2>
@@ -299,6 +307,17 @@
   {% endif %}
   {% endif %}
 
+  {% if limitations %}
+  <div style="background: #fff7ed; border-left: 4px solid #ea580c; padding: 8px 12px; margin: 10px 0; font-size: 8.8pt;">
+    <strong>Limitations of This Assessment:</strong>
+    <ul style="margin: 4px 0 0 18px; padding: 0;">
+      {% for lim in limitations %}
+      <li>{{ lim }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
   {% if masvs_matrix %}
   <h3>OWASP MASVS v2.0 Domain Coverage</h3>
   <table class="summary-table">
@@ -319,6 +338,103 @@
         <td>{{ m.findings_count }}</td>
         <td>{% if m.highest_severity != "None" %}<span class="badge badge-{{ m.highest_severity }}">{{ m.highest_severity }}</span>{% else %}None{% endif %}</td>
         <td>{{ m.status }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if mobile_top10_matrix %}
+  <h3>OWASP Mobile Top 10 (2024) Coverage</h3>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 14%;">Category</th>
+        <th style="width: 48%;">OWASP Mobile Top 10 Control Area</th>
+        <th style="width: 18%;">Findings</th>
+        <th style="width: 20%;">Max Severity</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for m in mobile_top10_matrix %}
+      <tr>
+        <td><code>{{ m.code }}</code></td>
+        <td>{{ m.category }}</td>
+        <td>{{ m.findings_count }}</td>
+        <td>{% if m.highest_severity != "None" %}<span class="badge badge-{{ m.highest_severity }}">{{ m.highest_severity }}</span>{% else %}None{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if bfsi_matrix %}
+  <h3>Indian BFSI &amp; Regulatory Control Mapping</h3>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 28%;">Framework / Standard</th>
+        <th style="width: 38%;">Control Scope</th>
+        <th style="width: 12%;">Findings</th>
+        <th style="width: 12%;">Max Severity</th>
+        <th style="width: 10%;">Rule IDs</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for b in bfsi_matrix %}
+      <tr>
+        <td><strong>{{ b.framework }}</strong></td>
+        <td>{{ b.description }}</td>
+        <td>{{ b.findings_count }}</td>
+        <td>{% if b.highest_severity != "None" %}<span class="badge badge-{{ b.highest_severity }}">{{ b.highest_severity }}</span>{% else %}None{% endif %}</td>
+        <td><code>{{ b.related_ids | join(", ") if b.related_ids else "—" }}</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if manual_checklist %}
+  <h3>Attack-Surface Manual Testing Checklist (Advisory Aid)</h3>
+  <p style="font-size: 8pt; color: #475569;"><em>Note: Derived from custom URL schemes, WebView handlers, and heuristic Mach-O symbol extraction (class-dump surface is a manual aid, not automated vulnerability findings).</em></p>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 28%;">Attack Surface</th>
+        <th style="width: 54%;">Recommended Manual Flows to Verify</th>
+        <th style="width: 18%;">Status</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in manual_checklist %}
+      <tr>
+        <td><strong>{{ item.surface }}</strong></td>
+        <td>{{ item.flows_to_test }}</td>
+        <td>{{ item.status }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if remediation_roadmap %}
+  <h3>Prioritized Remediation Roadmap</h3>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 16%;">Priority</th>
+        <th style="width: 36%;">Action Item</th>
+        <th style="width: 16%;">Related Finding(s)</th>
+        <th style="width: 32%;">Business &amp; Security Rationale</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in remediation_roadmap %}
+      <tr>
+        <td><strong>{{ row.priority }}</strong></td>
+        <td>{{ row.action_item }}</td>
+        <td><code>{{ row.related_findings }}</code></td>
+        <td>{{ row.rationale }}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -354,7 +470,7 @@
         <td>{{ "%.1f"|format(f.cvss_score) }}</td>
         <td>{{ f.occurrence_count or 1 }}</td>
         <td>{{ f.masvs_category }}</td>
-        <td>{{ f.validation_status or "Suspected" }} ({{ f.confidence or "Medium" }})</td>
+        <td>{{ f.verification_status or f.validation_status or "Static-only" }} ({{ f.confidence or "Medium" }})</td>
         <td>{{ f.title }}</td>
       </tr>
       {% endfor %}
@@ -377,9 +493,15 @@
         <strong>CVSS v{{ f.cvss_version or "4.0" }}:</strong> {{ "%.1f"|format(f.cvss_score) }} <code>{{ f.cvss_vector }}</code> &nbsp;|&nbsp;
         <strong>MASVS:</strong> {{ f.masvs_category }} &nbsp;|&nbsp;
         <strong>MASTG:</strong> {{ f.mastg_test_id }} &nbsp;|&nbsp;
+        {% if f.maswe_id %}<strong>MASWE:</strong> {{ f.maswe_id }} &nbsp;|&nbsp;{% endif %}
         <strong>CWE:</strong> {{ f.cwe or "N/A" }} &nbsp;|&nbsp;
-        <strong>Status:</strong> {{ f.validation_status or "Suspected" }} / {{ f.retest_status or "Open" }}
+        {% if f.owasp_mobile_top10 %}<strong>Mobile Top 10:</strong> {{ f.owasp_mobile_top10 }} &nbsp;|&nbsp;{% endif %}
+        <strong>Likelihood:</strong> {{ f.likelihood or "Medium" }} &nbsp;|&nbsp;
+        <strong>Verification:</strong> {{ f.verification_status or "Static-only" }} ({{ f.validation_status or "Suspected" }} / {{ f.retest_status or "Open" }})
       </div>
+      {% if f.compliance_tags %}
+      <div class="finding-meta"><strong>Compliance Mapping:</strong> {{ f.compliance_tags | join(", ") }}</div>
+      {% endif %}
       <div><strong>Affected Component / Location:</strong> <code>{{ f.location }}</code></div>
       {% if f.affected_locations and (f.affected_locations | length) > 1 %}
       <details class="loc-details">
@@ -398,9 +520,12 @@
       <div><strong>POC / Verification Steps:</strong></div>
       <div class="poc-box">{{ f.poc }}</div>
       {% endif %}
-      {% if f.impact %}<div><strong>Impact:</strong> {{ f.impact }} (Likelihood: {{ f.likelihood or "Medium" }})</div>{% endif %}
+      {% if f.impact %}<div><strong>Impact:</strong> {{ f.impact }} (<strong>Likelihood:</strong> {{ f.likelihood or "Medium" }})</div>{% endif %}
       <div><strong>Patching Recommendation:</strong></div>
       <div class="patch-box">{{ f.patching_recommendation or f.remediation }}</div>
+      {% if f.references %}
+      <div class="finding-meta"><strong>References:</strong> {{ f.references | join(" | ") }}</div>
+      {% endif %}
       {% if f.evidence_ids %}
       <div><strong>Linked Evidence IDs:</strong> <code>{{ f.evidence_ids[:10] | join(", ") }}</code>{% if (f.evidence_ids | length) > 10 %} (+{{ (f.evidence_ids | length) - 10 }} more){% endif %}</div>
       {% endif %}
@@ -494,6 +619,94 @@
         </td>
       </tr>
       {% endif %}
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2>7. Conclusion, Next Steps &amp; Governance Sign-Off</h2>
+  <p>
+    <strong>Assessment Conclusion:</strong> A total of {{ findings | length }} consolidated finding(s) were identified across {{ metadata.app_name }}
+    (Critical: {{ severity_counts.Critical }}, High: {{ severity_counts.High }}, Medium: {{ severity_counts.Medium }}, Low: {{ severity_counts.Low }}, Info: {{ severity_counts.Info }}).
+    Prioritize remediation of all Critical and High findings before production App Store / Enterprise distribution, validate BOLA/business-logic controls with authorized test accounts, and schedule a formal retest (`tirios retest`) upon fix delivery.
+  </p>
+  <p style="font-size: 8.5pt; color: #475569;">
+    <strong>Scope &amp; Disclaimer:</strong> This report reflects the security posture of <code>{{ metadata.bundle_id }}</code> (v{{ metadata.bundle_version }}) under the executed assessment profile (<code>{{ metadata.profile or "standard" }}</code>) at the time of testing. Findings marked <em>Suspected</em> require manual assessor verification against live runtime/backend behavior prior to final client sign-off.
+  </p>
+  <table class="meta-table">
+    <tr>
+      <td class="label">Assessed By</td><td>___________________</td>
+      <td class="label">Reviewed By</td><td>___________________</td>
+    </tr>
+    <tr>
+      <td class="label">Sign-Off Status</td><td>Pending / Final</td>
+      <td class="label">Date</td><td>{{ generated_at }}</td>
+    </tr>
+  </table>
+
+  {% if risk_rating_criteria %}
+  <h2>Appendix A — CVSS v4.0 Risk Rating Criteria</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 16%;">Severity</th>
+        <th style="width: 18%;">CVSS v4.0 Range</th>
+        <th style="width: 66%;">Classification Definition</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for sev, rng, desc in risk_rating_criteria %}
+      <tr>
+        <td><span class="badge badge-{{ sev }}">{{ sev }}</span></td>
+        <td><code>{{ rng }}</code></td>
+        <td>{{ desc }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if glossary_definitions %}
+  <h2>Appendix B — Key Definitions &amp; Standards References</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 28%;">Term / Standard</th>
+        <th style="width: 72%;">Definition</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for term, defn in glossary_definitions %}
+      <tr>
+        <td><strong>{{ term }}</strong></td>
+        <td>{{ defn }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if active_request_log %}
+  <h2>Appendix C — Active Testing Scope &amp; Request Audit Log</h2>
+  <table class="summary-table">
+    <thead>
+      <tr>
+        <th style="width: 18%;">Timestamp</th>
+        <th style="width: 10%;">Method</th>
+        <th style="width: 44%;">Target URL</th>
+        <th style="width: 10%;">Status</th>
+        <th style="width: 18%;">Purpose</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for req in active_request_log[:100] %}
+      <tr>
+        <td><code>{{ req.timestamp }}</code></td>
+        <td><strong>{{ req.method }}</strong></td>
+        <td><code>{{ req.url }}</code></td>
+        <td>{{ req.status }}</td>
+        <td>{{ req.purpose }}</td>
+      </tr>
       {% endfor %}
     </tbody>
   </table>

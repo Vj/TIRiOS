@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from tir_ios.modules.dast.frida_runner import FridaRuntimeAuditor
@@ -52,8 +53,13 @@ def test_frida_runtime_auditor_events_and_deferred_resume():
     mock_script = MagicMock()
     mock_device.attach.return_value = mock_session
     mock_session.create_script.return_value = mock_script
+    fake_frida = SimpleNamespace(
+        get_usb_device=lambda timeout=5: mock_device,
+        get_device=lambda udid: mock_device,
+        InvalidOperationError=Exception,
+    )
 
-    with patch("tir_ios.modules.dast.frida_runner.frida.get_usb_device", return_value=mock_device):
+    with patch("tir_ios.modules.dast.frida_runner.frida", fake_frida):
         auditor = FridaRuntimeAuditor(bundle_id="com.example.demo")
         auditor.start(spawn=True, resume=False)
         mock_device.resume.assert_not_called()

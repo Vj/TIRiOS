@@ -11,8 +11,26 @@ from typing import Any, Dict, List, Optional, Set
 
 from tir_ios.core.models import Finding, ScanReport
 from tir_ios.modules.sast.dependency_scanner import DependencyAndSBOMScanner
-from tir_ios.reporting.pdf_generator import PDFReportGenerator, attach_screenshot_data_uris
+from tir_ios.reporting.pdf_generator import (
+    PDFReportGenerator,
+    RISK_RATING_CRITERIA,
+    attach_screenshot_data_uris,
+    build_remediation_roadmap,
+    safe_weasyprint_url_fetcher,
+)
 from tir_ios.validation.correlator import FindingCorrelator
+
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _escape_csv_cell(val: Any) -> Any:
+    """Prevents CSV/spreadsheet formula injection on string cells starting with dangerous prefixes."""
+    if not isinstance(val, str):
+        return val
+    if val and val[0] in _FORMULA_PREFIXES:
+        return f"'{val}"
+    return val
 
 
 class ReportExporter:
@@ -41,13 +59,17 @@ class ReportExporter:
             "phase",
             "masvs_category",
             "mastg_test_id",
+            "maswe_id",
             "cwe",
+            "owasp_mobile_top10",
+            "compliance_tags",
             "affected_component",
             "affected_symbol",
             "location",
             "affected_locations",
             "affected_version",
             "validation_status",
+            "verification_status",
             "lifecycle_status",
             "confidence",
             "confidence_score",
@@ -60,6 +82,7 @@ class ReportExporter:
             "likelihood",
             "remediation",
             "patching_recommendation",
+            "references",
         ]
         with open(out, "w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -67,7 +90,9 @@ class ReportExporter:
             for finding in report.findings:
                 d = finding.to_dict()
                 d["affected_locations"] = "; ".join(d.get("affected_locations") or [])
-                writer.writerow({k: d.get(k, "") for k in fieldnames})
+                d["compliance_tags"] = "; ".join(d.get("compliance_tags") or [])
+                d["references"] = "; ".join(d.get("references") or [])
+                writer.writerow({k: _escape_csv_cell(d.get(k, "")) for k in fieldnames})
         return out
 
     @staticmethod
@@ -133,8 +158,11 @@ class ReportExporter:
                         "cvss_vector": f.cvss_vector,
                         "masvs_category": f.masvs_category,
                         "mastg_test_id": f.mastg_test_id,
+                        "maswe_id": f.maswe_id,
                         "cwe": f.cwe,
-                        "tags": ["security", "ios", f.masvs_category] if f.masvs_category else ["security", "ios"],
+                        "owasp_mobile_top10": f.owasp_mobile_top10,
+                        "compliance_tags": list(f.compliance_tags),
+                        "tags": [t for t in ("security", "ios", f.masvs_category, f.owasp_mobile_top10, *f.compliance_tags) if t],
                     },
                 }
 
@@ -160,7 +188,9 @@ class ReportExporter:
                         "cvss4_score": float(f.cvss_score),
                         "cvss4_vector": f.cvss_vector,
                         "validation_status": f.validation_status,
+                        "verification_status": f.verification_status,
                         "lifecycle_status": f.lifecycle_status,
+                        "maswe_id": f.maswe_id,
                         "occurrence_count": f.occurrence_count,
                     },
                 }
@@ -269,7 +299,7 @@ class ReportExporter:
 
         out = Path(output_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        HTML(string=ReportExporter.render_retest_html(comparison)).write_pdf(str(out))
+        HTML(string=ReportExporter.render_retest_html(comparison), url_fetcher=safe_weasyprint_url_fetcher).write_pdf(str(out))
         return out
 
     @staticmethod
@@ -296,7 +326,7 @@ class ReportExporter:
 
         out = Path(output_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        HTML(string=ReportExporter.render_evidence_appendix_html(report)).write_pdf(str(out))
+        HTML(string=ReportExporter.render_evidence_appendix_html(report), url_fetcher=safe_weasyprint_url_fetcher).write_pdf(str(out))
         return out
 
     @staticmethod
@@ -334,6 +364,8 @@ class ReportExporter:
             metadata=payload["metadata"],
             severity_counts=severity_counts,
             priority_findings=priority_findings,
+            remediation_roadmap=build_remediation_roadmap(findings),
+            risk_rating_criteria=RISK_RATING_CRITERIA,
             assessment_summary=summary,
             assistant_analysis=assistant,
         )
@@ -351,7 +383,7 @@ class ReportExporter:
 
         out = Path(output_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
-        HTML(string=ReportExporter.render_executive_html(report)).write_pdf(str(out))
+        HTML(string=ReportExporter.render_executive_html(report), url_fetcher=safe_weasyprint_url_fetcher).write_pdf(str(out))
         return out
 
     @staticmethod

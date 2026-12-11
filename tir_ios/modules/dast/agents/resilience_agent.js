@@ -63,6 +63,14 @@ if (ObjC.available) {
                             `Keychain item (service='${svcVal}', account='${acctVal}') sets kSecAttrSynchronizable=true (syncs via iCloud Keychain)`
                         );
                     }
+                    const SENSITIVE_KC_RE = /(token|auth|session|secret|password|pin|otp|key)/i;
+                    if (!hasAcl && (SENSITIVE_KC_RE.test(svcVal) || SENSITIVE_KC_RE.test(acctVal))) {
+                        emitEvent(
+                            'KEYCHAIN_MISSING_ACL',
+                            `Security.framework ${fnName}`,
+                            `Sensitive Keychain item (service='${svcVal}', account='${acctVal}') stored without kSecAttrAccessControl biometric/passcode ACL`
+                        );
+                    }
                 } catch (_) {}
             }
         });
@@ -118,12 +126,67 @@ if (ObjC.available) {
         });
     }
 
-    // 3. Passive Telemetry for Jailbreak, Anti-Debugging & Apple App Attest
+    // 3. Passive Telemetry & Effectiveness Reaction Tracking for Jailbreak, Anti-Debugging & App Attest
     const telemetry = {
         sawJailbreakCheck: false,
         sawAntiDebugCheck: false,
-        sawAppAttest: false
+        sawAppAttest: false,
+        lastTriggerMs: 0,
+        reactionObserved: 'none',
+        reactionDetails: []
     };
+
+    const recordResilienceTrigger = (kind) => {
+        if (kind === 'jb') telemetry.sawJailbreakCheck = true;
+        if (kind === 'dbg') telemetry.sawAntiDebugCheck = true;
+        telemetry.lastTriggerMs = Date.now();
+    };
+
+    const recordReaction = (mode, detail) => {
+        if (telemetry.lastTriggerMs && (Date.now() - telemetry.lastTriggerMs) < 8000) {
+            telemetry.reactionObserved = mode;
+            if (telemetry.reactionDetails.length < 10) {
+                telemetry.reactionDetails.push(`${mode}: ${detail}`);
+            }
+        }
+    };
+
+    try {
+        ['exit', '_exit', 'abort'].forEach((termFn) => {
+            const ptr = Module.findExportByName('libSystem.B.dylib', termFn);
+            if (!ptr) return;
+            Interceptor.attach(ptr, {
+                onEnter() {
+                    recordReaction('terminated', termFn);
+                }
+            });
+        });
+
+        const UIAlertController = ObjC.classes.UIAlertController;
+        if (UIAlertController && UIAlertController['+ alertControllerWithTitle:message:preferredStyle:']) {
+            const ALERT_SEC_RE = /(jailbreak|rooted|compromised|tamper|integrity|debugger|frida|security policy|unsupported device)/i;
+            Interceptor.attach(UIAlertController['+ alertControllerWithTitle:message:preferredStyle:'].implementation, {
+                onEnter(args) {
+                    try {
+                        const t = args[2].isNull() ? '' : new ObjC.Object(args[2]).toString();
+                        const m = args[3].isNull() ? '' : new ObjC.Object(args[3]).toString();
+                        if (ALERT_SEC_RE.test(`${t} ${m}`)) {
+                            recordReaction('alert_blocked', t || m.slice(0, 60));
+                        }
+                    } catch (_) {}
+                }
+            });
+        }
+
+        const NSURLSession = ObjC.classes.NSURLSession;
+        if (NSURLSession && NSURLSession['- invalidateAndCancel']) {
+            Interceptor.attach(NSURLSession['- invalidateAndCancel'].implementation, {
+                onEnter() {
+                    recordReaction('network_revoked', 'NSURLSession.invalidateAndCancel');
+                }
+            });
+        }
+    } catch (_) {}
 
     try {
         const DCAppAttestService = ObjC.classes.DCAppAttestService;
@@ -167,7 +230,7 @@ if (ObjC.available) {
                     if (args[0].isNull()) return;
                     const path = args[0].readUtf8String();
                     if (path && JB_PATHS.some((jb) => path.includes(jb))) {
-                        telemetry.sawJailbreakCheck = true;
+                        recordResilienceTrigger('jb');
                     }
                 } catch (_) {}
             }
@@ -182,7 +245,7 @@ if (ObjC.available) {
                     if (retval.isNull()) return;
                     const img = retval.readUtf8String();
                     if (img && (img.includes('Substrate') || img.includes('Frida') || img.includes('ElleKit') || img.includes('libhooker'))) {
-                        telemetry.sawJailbreakCheck = true;
+                        recordResilienceTrigger('jb');
                     }
                 } catch (_) {}
             }
@@ -199,7 +262,7 @@ if (ObjC.available) {
                     const mib0 = args[0].readS32();
                     const mib1 = args[0].add(4).readS32();
                     if (mib0 === 1 && mib1 === 14) {
-                        telemetry.sawAntiDebugCheck = true;
+                        recordResilienceTrigger('dbg');
                     }
                 } catch (_) {}
             }
@@ -211,7 +274,7 @@ if (ObjC.available) {
         Interceptor.attach(ptracePtr, {
             onEnter(args) {
                 if (args[0].toInt32() === 31) { // PT_DENY_ATTACH
-                    telemetry.sawAntiDebugCheck = true;
+                    recordResilienceTrigger('dbg');
                 }
             }
         });

@@ -3,11 +3,11 @@ from __future__ import annotations
 from collections import Counter
 import math
 from pathlib import Path
-import plistlib
 import re
 from typing import Dict, Iterable, List, Set, Tuple
 import lief
 
+from tir_ios.core.ipa_extractor import safe_plist_loads
 from tir_ios.core.models import Finding, Severity
 from tir_ios.core.rule_registry import RuleRegistry
 
@@ -33,6 +33,11 @@ SECRET_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None, str]] = {
         re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{24,99}\b"),
         Severity.CRITICAL,
         "Never embed Stripe secret keys in client apps; route payment intent creation through a backend server and use publishable keys (pk_*) only.",
+    ),
+    "Razorpay API / Secret Key": (
+        re.compile(r"\brzp_(?:live|test)_[0-9A-Za-z]{14,}\b"),
+        Severity.HIGH,
+        "Rotate Razorpay credentials, keep key_secret strictly on the backend server for signature/order verification, and restrict client checkout identifiers.",
     ),
     "GitHub Personal Access Token": (
         re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,255}\b"),
@@ -67,7 +72,7 @@ SECRET_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity | None, str]] = {
     ),
 }
 
-SCANNABLE_EXTENSIONS = {".plist", ".json", ".js", ".xml", ".strings", ".yaml", ".yml", ".config", ".env"}
+SCANNABLE_EXTENSIONS = {".plist", ".json", ".js", ".xml", ".strings", ".yaml", ".yml", ".config", ".env", ".xcconfig"}
 UUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 HEX_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{32,128}$")
 CANDIDATE_TOKEN_PATTERN = re.compile(r"\b[A-Za-z0-9+/=_\-]{24,128}\b")
@@ -118,6 +123,8 @@ class SecretsScanner:
             for text_chunk in self._extract_macho_strings(flutter_app_bin):
                 findings.extend(self._scan_text(text_chunk, location=flutter_rel, allow_entropy=False))
 
+        findings.extend(self._audit_debug_and_staging_artifacts())
+
         for file_path in self.app_dir.rglob("*"):
             if not file_path.is_file() or file_path == self.main_binary_path:
                 continue
@@ -132,6 +139,81 @@ class SecretsScanner:
                 allow_entropy = self._should_scan_entropy(rel_path, content)
                 findings.extend(self._scan_text(content, location=rel_path, allow_entropy=allow_entropy))
 
+        return findings
+
+    def _audit_debug_and_staging_artifacts(self) -> List[Finding]:
+        """Detects .dSYM, .map, .xcconfig, bundled certs (.p12/.pfx/.pem/.mobileconfig), pre-populated DBs & hot-patch SDKs."""
+        from tir_ios.modules.dast.storage_monitor import SandboxStorageMonitor
+
+        findings: List[Finding] = []
+        debug_suffixes = {".map", ".xcconfig"}
+        cert_suffixes = {".p12", ".pfx", ".pem", ".cer", ".der", ".mobileconfig"}
+        hotpatch_markers = ("jspatch", "codepush", "exupdates", "expoupdates", "msaccodepush")
+        for path in sorted(self.app_dir.rglob("*")):
+            rel = f"Payload/{self.app_dir.name}/{path.relative_to(self.app_dir).as_posix()}"
+            low = path.name.lower()
+            if path.is_dir() and low.endswith(".dsym"):
+                fp = ("DEBUG_ARTIFACT", rel, "dSYM")
+                if fp not in self._seen_fingerprints:
+                    self._seen_fingerprints.add(fp)
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-SAST-031",
+                            location=rel,
+                            evidence=f"Debug symbol bundle (.dSYM) shipped inside release IPA: {path.name}",
+                            title_suffix="(Bundled dSYM Debug Symbols)",
+                            severity_override=Severity.MEDIUM,
+                        )
+                    )
+            elif path.is_dir() and any(hp in low for hp in hotpatch_markers):
+                fp = ("HOTPATCH_SDK", rel, low)
+                if fp not in self._seen_fingerprints:
+                    self._seen_fingerprints.add(fp)
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-SAST-036",
+                            location=rel,
+                            evidence=f"Remote hot-patch / dynamic code update framework bundled: {path.name} (verify payload signature enforcement).",
+                            title_suffix="(Remote Hot-Patch / Dynamic Update SDK)",
+                            severity_override=Severity.MEDIUM,
+                        )
+                    )
+            elif path.is_file() and (path.suffix.lower() in debug_suffixes or low.endswith(".js.map")):
+                fp = ("DEBUG_ARTIFACT", rel, path.suffix.lower())
+                if fp not in self._seen_fingerprints:
+                    self._seen_fingerprints.add(fp)
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-SAST-031",
+                            location=rel,
+                            evidence=f"Build/source-map artifact shipped inside release IPA: {path.name}",
+                            title_suffix=f"(Bundled {path.suffix or '.map'} Artifact)",
+                            severity_override=Severity.LOW,
+                        )
+                    )
+            elif path.is_file() and path.suffix.lower() in cert_suffixes:
+                fp = ("EMBEDDED_CERT_OR_PROFILE", rel, path.suffix.lower())
+                if fp not in self._seen_fingerprints:
+                    self._seen_fingerprints.add(fp)
+                    is_priv_material = path.suffix.lower() in {".p12", ".pfx", ".pem"}
+                    findings.append(
+                        self.registry.build_finding(
+                            rule_id="TIR-IOS-SAST-020" if is_priv_material else "TIR-IOS-SAST-032",
+                            location=rel,
+                            evidence=f"Bundled cryptographic certificate/key or configuration profile shipped in IPA: {path.name}",
+                            title_suffix=f"(Bundled {path.suffix} Artifact)",
+                            severity_override=Severity.HIGH if path.suffix.lower() in {".p12", ".pfx"} else Severity.LOW,
+                        )
+                    )
+            elif path.is_file() and path.suffix.lower() in {".sqlite", ".sqlite3", ".db"} and path.stat().st_size <= self.max_file_size_bytes:
+                try:
+                    head = path.read_bytes()[:16]
+                    if head.startswith(b"SQLite format 3\x00"):
+                        db_text = SandboxStorageMonitor._dump_sqlite_text(path)
+                        if db_text:
+                            findings.extend(self._scan_text(db_text, location=rel, allow_entropy=False))
+                except Exception:
+                    pass
         return findings
 
     def extract_macho_strings(
@@ -175,7 +257,7 @@ class SecretsScanner:
         try:
             raw = file_path.read_bytes()
             if file_path.suffix.lower() in {".plist", ".strings"} and raw.startswith(b"bplist"):
-                parsed = plistlib.loads(raw)
+                parsed = safe_plist_loads(raw, str(file_path.name))
                 return SecretsScanner._flatten_plist(parsed)
             return raw.decode("utf-8", errors="ignore")
         except Exception:

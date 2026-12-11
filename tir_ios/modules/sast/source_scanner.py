@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+import shutil
+import subprocess
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import lief
 
 from tir_ios.core.models import Finding, Severity
@@ -103,14 +106,102 @@ SOURCE_PATTERNS: Dict[str, Tuple[re.Pattern[str], Severity, str, str]] = {
         "MASVS-AUTH-2",
     ),
     "Hardcoded React Native / Hybrid API Secret": (
-        re.compile(r"(?i)(?:FIREBASE_API_KEY|STRIPE_SECRET|CLIENT_SECRET|PRIVATE_KEY)\s*[:=]\s*[\"'][^\"']{12,}[\"']"),
+        re.compile(r"(?i)(?:FIREBASE_API_KEY|STRIPE_SECRET|CLIENT_SECRET|PRIVATE_KEY|RAZORPAY_SECRET)\s*[:=]\s*[\"'][^\"']{12,}[\"']"),
         Severity.HIGH,
         "Remove hardcoded secrets from JS/TS source bundles and fetch short-lived scoped tokens at runtime.",
         "MASVS-STORAGE-1",
     ),
+    "Native UserDefaults / NSUserDefaults Cleartext Secret Storage": (
+        re.compile(
+            r"(?i)(?:UserDefaults\.standard\.set|NSUserDefaults[^\n;]*(?:setObject|setValue|set\())"
+            r"[^\n]*(?:token|password|secret|pin|otp|api_?key|auth)"
+        ),
+        Severity.MEDIUM,
+        "Store sensitive credentials and tokens in the iOS Keychain instead of UserDefaults / NSUserDefaults.",
+        "MASVS-STORAGE-1",
+    ),
+    "WKWebView Dynamic evaluateJavaScript / Bridge / File BaseURL": (
+        re.compile(
+            r"(?:evaluateJavaScript\s*\([^)]*(?:\\\(|%s|%@|\+\s*[a-zA-Z_])|"
+            r"loadHTMLString\s*\([^)]*file://|"
+            r"addScriptMessageHandler\s*\()"
+        ),
+        Severity.MEDIUM,
+        "Avoid string-concatenated evaluateJavaScript, file:// baseURLs in loadHTMLString, and unvalidated WKScriptMessageHandler origins.",
+        "MASVS-PLATFORM-2",
+    ),
+    "Universal Link / Scene Deep Link Handler Inspection": (
+        re.compile(r"continueUserActivity|openURLContexts"),
+        Severity.INFO,
+        "Validate Universal Link domain/path and sanitize parameters before opening WebViews or triggering authenticated state changes.",
+        "MASVS-PLATFORM-1",
+    ),
+    "Sensitive Input Field Missing Secure Entry (isSecureTextEntry = false)": (
+        re.compile(r"isSecureTextEntry\s*=\s*false"),
+        Severity.LOW,
+        "Set isSecureTextEntry = true (or SwiftUI SecureField) on password, PIN, and OTP inputs to prevent shoulder surfing and screenshot leaks.",
+        "MASVS-STORAGE-2",
+    ),
+    "File Write Missing Complete Data Protection (NSFileProtectionComplete)": (
+        re.compile(r"\.write\s*\([^)]*options\s*:\s*\[\s*\]|\.noFileProtection|NSDataWritingWithoutOverwriting"),
+        Severity.LOW,
+        "Apply .completeFileProtection (NSFileProtectionComplete) when writing sensitive files to the app sandbox.",
+        "MASVS-STORAGE-1",
+    ),
+    "CommonCrypto CCCrypt With Hardcoded / Null IV": (
+        re.compile(r"CCCrypt\s*\([^;]*(?:\bnil\b|\bNULL\b|0x00)"),
+        Severity.MEDIUM,
+        "Generate a fresh cryptographically random IV per encryption via SecRandomCopyBytes() or migrate to CryptoKit AES.GCM.",
+        "MASVS-CRYPTO-1",
+    ),
+    "Debug Flag / Staging Override Leftover (#if DEBUG / Test Bypass)": (
+        re.compile(r"#if\s+DEBUG\b[^\n]*|(?:skipSSLPinning|bypassJailbreak|useMockAuth|debugBypass)\s*[:=]\s*true"),
+        Severity.LOW,
+        "Audit #if DEBUG blocks and strip test authentication/TLS/jailbreak bypass flags from Release targets.",
+        "MASVS-RESILIENCE-3",
+    ),
+    "Xamarin / .NET MAUI Unvalidated TLS Callback or Cleartext Preferences": (
+        re.compile(r"(?i)ServerCertificateValidationCallback\s*[+=]|Preferences\.Set\s*\([^)]*(?:token|password|secret|pin|otp)"),
+        Severity.HIGH,
+        "Use SecureStorage.Default.SetAsync for credentials in MAUI/Xamarin and never accept arbitrary certificates in ServerCertificateValidationCallback.",
+        "MASVS-NETWORK-2",
+    ),
+    "Remote Hot-Patch / Dynamic Code Loading (JSPatch / CodePush / JSContext)": (
+        re.compile(r"(?:JSPatch|CodePush\.sync|JSEvaluateScript|JSContext\s*\([^)]*\)\.evaluateScript|dlopen\s*\()"),
+        Severity.HIGH,
+        "Verify cryptographic signature enforcement on dynamic update bundles and eliminate unauthenticated remote code execution paths.",
+        "MASVS-CODE-4",
+    ),
+    "OAuth / Auth Flow Hosted in WKWebView Instead of ASWebAuthenticationSession": (
+        re.compile(r"(?i)WKWebView[^\n]*oauth|oauth[^\n]*WKWebView|UIWebView[^\n]*authorize"),
+        Severity.MEDIUM,
+        "Use ASWebAuthenticationSession with PKCE for OAuth/OIDC flows rather than an embedded WKWebView.",
+        "MASVS-AUTH-1",
+    ),
+    "Insecure / Cleartext Non-HTTP Socket Protocol (ws:// / mqtt:// / CFSocket)": (
+        re.compile(r"(?:ws://|mqtt://|CFSocketCreate\s*\()"),
+        Severity.MEDIUM,
+        "Upgrade ws:// to wss:// and mqtt:// to mqtts:// (TLS 1.2+) for non-HTTP socket communication.",
+        "MASVS-NETWORK-1",
+    ),
+    "Client-Side Trust Logic (Price / Balance / Premium Flag / Local StoreKit Receipt)": (
+        re.compile(
+            r"(?i)(?:UserDefaults\.standard\.set[^\n]*(?:isPremium|isPro|wallet_?balance|balance|price|tier|isSubscribed|entitled)|"
+            r"Bundle\.main\.appStoreReceiptURL)"
+        ),
+        Severity.MEDIUM,
+        "Verify StoreKit receipts, pricing, balances, and subscription entitlements strictly server-side rather than trusting client-side defaults or local receipt parsing.",
+        "MASVS-RESILIENCE-3",
+    ),
+    "BFSI Device Binding / MPIN Client Indicators": (
+        re.compile(r"(?i)(?:UserDefaults[^\n]*(?:mpin|upi_?pin)|CTTelephonyNetworkInfo\b)"),
+        Severity.INFO,
+        "Store MPIN hashes/tokens in Keychain protected with kSecAttrAccessControl and enforce SIM/device binding verification server-side.",
+        "MASVS-AUTH-2",
+    ),
 }
 
-SOURCE_EXTENSIONS = {".swift", ".m", ".mm", ".h", ".c", ".cpp", ".dart", ".js", ".jsx", ".ts", ".tsx"}
+SOURCE_EXTENSIONS = {".swift", ".m", ".mm", ".h", ".c", ".cpp", ".dart", ".js", ".jsx", ".ts", ".tsx", ".cs"}
 
 _TYPE_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|final|abstract|\s)*\b(?:class|struct|actor|enum)\s+([A-Za-z_][A-Za-z0-9_]*)|@implementation\s+([A-Za-z_][A-Za-z0-9_]*)")
 _FUNC_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|static|class|override|mutating|async|\s)*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(|^\s*[-+]\s*\([^)]+\)\s*([A-Za-z_][A-Za-z0-9_:]*)|^\s*(?:Future<[^>]+>|void|async|function)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
@@ -119,9 +210,21 @@ _FUNC_DECL_RE = re.compile(r"^\s*(?:public|private|internal|fileprivate|open|sta
 class SourceCodeScanner:
     """M02/M10/M11: Static source-code scanner for Swift, Objective-C, Dart/Flutter, and RN projects."""
 
-    def __init__(self, source_dir: Path, registry: RuleRegistry | None = None):
+    def __init__(
+        self,
+        source_dir: Path,
+        registry: RuleRegistry | None = None,
+        custom_rules_path: Optional[Path] = None,
+        enable_semgrep: bool = False,
+        semgrep_runner: Optional[Callable[..., Any]] = None,
+    ):
         self.source_dir = Path(source_dir)
         self.registry = registry or RuleRegistry.default()
+        self.custom_rules_path = Path(custom_rules_path) if custom_rules_path else None
+        self.enable_semgrep = enable_semgrep
+        self.semgrep_runner = semgrep_runner
+        if self.custom_rules_path and self.custom_rules_path.is_file():
+            self.registry.register_custom_rules(self.custom_rules_path)
         self._seen: Set[Tuple[str, str, int]] = set()
 
     def _iter_source_files(self) -> List[Path]:
@@ -260,4 +363,65 @@ class SourceCodeScanner:
                         finding.patching_recommendation = remediation
                         finding.masvs_category = masvs
                         findings.append(finding)
+
+                for rid, crule in getattr(self.registry, "custom_rules", {}).items():
+                    raw_pat = str(crule.get("pattern", "")).strip()
+                    if not raw_pat:
+                        continue
+                    try:
+                        cre = re.compile(raw_pat)
+                    except re.error:
+                        continue
+                    if cre.search(line):
+                        key = (rid, rel_path, lineno)
+                        if key in self._seen:
+                            continue
+                        self._seen.add(key)
+                        snippet = line.strip()[:160]
+                        findings.append(
+                            self.registry.build_finding(
+                                rule_id=rid,
+                                location=f"{rel_path}:{lineno}",
+                                evidence=f"[{rid}] symbol={symbol} | {snippet}",
+                                affected_component=f"{rel_path} ({symbol})",
+                                affected_symbol=symbol,
+                            )
+                        )
+
+        if self.enable_semgrep:
+            findings.extend(self.run_semgrep_scan())
         return findings
+
+    def run_semgrep_scan(self, config: str = "p/swift") -> List[Finding]:
+        """Runs optional external Semgrep scanner on source_dir when installed."""
+        if not self.source_dir.is_dir():
+            return []
+        if self.semgrep_runner is None and not shutil.which("semgrep"):
+            return []
+        runner = self.semgrep_runner or subprocess.run
+        cmd = ["semgrep", "--json", "--quiet", "--config", config, str(self.source_dir)]
+        try:
+            proc = runner(cmd, capture_output=True, text=True, timeout=60)
+            payload = json.loads(proc.stdout or "{}")
+        except Exception:
+            return []
+
+        sev_map = {"ERROR": Severity.HIGH, "WARNING": Severity.MEDIUM, "INFO": Severity.LOW}
+        results: List[Finding] = []
+        for hit in payload.get("results", []):
+            path_str = str(hit.get("path", "source"))
+            start_line = int((hit.get("start") or {}).get("line", 1))
+            extra = hit.get("extra") or {}
+            check_id = str(hit.get("check_id") or "semgrep.custom")
+            msg = str(extra.get("message") or check_id)
+            raw_sev = str(extra.get("severity") or "WARNING").upper()
+            sev = sev_map.get(raw_sev, Severity.MEDIUM)
+            f = self.registry.build_finding(
+                rule_id="TIR-IOS-SAST-030",
+                location=f"{path_str}:{start_line}",
+                evidence=f"[Semgrep:{check_id}] {msg}",
+                title_suffix=f"(Semgrep: {check_id.split('.')[-1]})",
+                severity_override=sev,
+            )
+            results.append(f)
+        return results

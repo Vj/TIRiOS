@@ -41,6 +41,29 @@ _CONFIDENCE_SCORE_DEFAULTS: Dict[str, float] = {
     "Low": 0.35,
 }
 
+VALID_VERIFICATION_STATUSES = (
+    "Static-only",
+    "Dynamically Confirmed",
+    "Manually Verified",
+    "False Positive",
+)
+
+
+def _infer_verification_status(
+    phase: str, validation_status: str, lifecycle_status: str, explicit: str = ""
+) -> str:
+    if explicit in VALID_VERIFICATION_STATUSES:
+        return explicit
+    val_low = (validation_status or "").strip().lower()
+    life_low = (lifecycle_status or "").strip().lower()
+    if val_low == "false positive" or life_low in {"false positive", "suppressed"}:
+        return "False Positive"
+    if (phase or "").upper() in {"DAST", "API"} and val_low == "confirmed":
+        return "Dynamically Confirmed"
+    if val_low == "confirmed":
+        return "Manually Verified"
+    return "Static-only"
+
 
 def normalize_lifecycle_status(status: str) -> str:
     """Normalizes legacy or case-variant finding status names into the 12 canonical GAP-06 statuses."""
@@ -78,9 +101,13 @@ class Finding:
     impact: str = ""
     likelihood: str = ""
     cwe: str = ""
+    maswe_id: str = ""
+    owasp_mobile_top10: str = ""
+    compliance_tags: List[str] = field(default_factory=list)
     references: List[str] = field(default_factory=list)
     detection_status: str = "Detected"
     validation_status: str = "Suspected"  # Confirmed / Suspected / Inconclusive / False Positive
+    verification_status: str = ""  # Static-only / Dynamically Confirmed / Manually Verified / False Positive
     confidence: str = "Medium"  # High / Medium / Low
     confidence_score: float = 0.0
     exploitability: str = ""
@@ -117,6 +144,12 @@ class Finding:
                 self.lifecycle_status = normalize_lifecycle_status(self.validation_status)
             else:
                 self.lifecycle_status = self.detection_status or "Detected"
+        self.verification_status = _infer_verification_status(
+            self.phase,
+            self.validation_status,
+            self.lifecycle_status,
+            explicit=self.verification_status,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -151,9 +184,13 @@ class Finding:
             impact=data.get("impact", ""),
             likelihood=data.get("likelihood", ""),
             cwe=data.get("cwe", ""),
+            maswe_id=data.get("maswe_id", ""),
+            owasp_mobile_top10=data.get("owasp_mobile_top10", ""),
+            compliance_tags=list(data.get("compliance_tags", [])),
             references=list(data.get("references", [])),
             detection_status=data.get("detection_status", "Detected"),
             validation_status=data.get("validation_status", "Suspected"),
+            verification_status=data.get("verification_status", ""),
             confidence=data.get("confidence", "Medium"),
             confidence_score=float(data.get("confidence_score", 0.0)),
             exploitability=data.get("exploitability", ""),
